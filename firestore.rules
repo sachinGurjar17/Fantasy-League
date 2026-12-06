@@ -1,0 +1,207 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function self(uid) { return signedIn() && request.auth.uid == uid; }
+    function admin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.enabled == true;
+    }
+    function fixtureMatchdayPublished(fixtureId) {
+      let fixture = get(/databases/$(database)/documents/footballFixtures/$(fixtureId)).data;
+      return fixture.fantasyMatchdayId is string
+        && exists(/databases/$(database)/documents/matchdays/$(fixture.fantasyMatchdayId))
+        && get(/databases/$(database)/documents/matchdays/$(fixture.fantasyMatchdayId)).data.status == 'published';
+    }
+
+    // Provision only in Firebase Console or another trusted operator environment.
+    match /admins/{uid} { allow read: if self(uid) || admin(); allow write: if false; }
+
+    match /config/{document} {
+      allow read: if document == 'season' || document == 'footballScoring';
+      allow write: if admin() && (document == 'season' || document == 'footballScoring');
+    }
+    match /users/{uid} {
+      allow read: if self(uid) || admin();
+      allow create: if self(uid)
+        && request.resource.data.keys().hasOnly(['username','displayName','email','role','createdAt'])
+        && request.resource.data.role == 'user'
+        && request.resource.data.username is string
+        && request.resource.data.username.matches('^[a-z0-9_]{3,20}$')
+        && existsAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username))
+        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == uid;
+      allow update: if self(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName','email','updatedAt']);
+      allow delete: if false;
+    }
+    match /usernames/{username} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.keys().hasOnly(['uid','username','createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.username == username
+        && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == username;
+      allow update, delete: if false;
+    }
+    match /players/{playerId} {
+      allow read: if admin() || resource.data.active == true;
+      allow create, update, delete: if admin();
+    }
+    match /squads/{uid} {
+      allow read: if self(uid) || resource.data.published == true || admin();
+      allow create, update: if self(uid)
+        && request.resource.data.keys().hasOnly(['username','playerIds','startingXI','benchPlayerIds','captainId','viceCaptainId','matchdayId','published','updatedAt'])
+        && request.resource.data.username is string
+        && request.resource.data.playerIds is list
+        && request.resource.data.playerIds.size() == 15
+        && request.resource.data.playerIds.toSet().size() == 15
+        && request.resource.data.startingXI is list
+        && request.resource.data.startingXI.size() == 11
+        && request.resource.data.benchPlayerIds is list
+        && request.resource.data.benchPlayerIds.size() == 4
+        && request.resource.data.captainId is string
+        && request.resource.data.viceCaptainId is string
+        && request.resource.data.captainId != request.resource.data.viceCaptainId
+        && request.resource.data.startingXI.hasAll([request.resource.data.captainId,request.resource.data.viceCaptainId])
+        && request.resource.data.playerIds.toSet().hasAll(request.resource.data.startingXI)
+        && request.resource.data.playerIds.toSet().hasAll(request.resource.data.benchPlayerIds)
+        && !request.resource.data.startingXI.toSet().hasAny(request.resource.data.benchPlayerIds)
+        && request.resource.data.published == true
+        && exists(/databases/$(database)/documents/matchdays/$(request.resource.data.matchdayId))
+        && get(/databases/$(database)/documents/matchdays/$(request.resource.data.matchdayId)).data.status == 'draft'
+        && request.time < get(/databases/$(database)/documents/matchdays/$(request.resource.data.matchdayId)).data.deadline;
+      allow delete: if false;
+    }
+    match /matchdays/{matchdayId} {
+      allow read: if true;
+      allow create: if admin()
+        && request.resource.data.keys().hasOnly(['number','name','deadline','status','createdAt'])
+        && request.resource.data.number is int
+        && request.resource.data.name is string
+        && request.resource.data.deadline is timestamp
+        && request.resource.data.status == 'draft';
+      allow update: if admin();
+      allow delete: if false;
+      match /scoreAudit/{auditId} {
+        allow read: if admin();
+        allow create: if admin()
+          && request.resource.data.actorUid == request.auth.uid
+          && request.resource.data.action is string;
+        allow update, delete: if false;
+      }
+      match /scores/{playerId} {
+        allow read: if admin() || get(/databases/$(database)/documents/matchdays/$(matchdayId)).data.status == 'published';
+        allow create, update: if admin()
+          && request.resource.data.keys().hasOnly(['matchdayId','playerId','points','played','updatedAt','source','manualOverride','reviewRequired','reviewReasons','apiFootballFixtureIds','positionAtGameweek','breakdown','fixtureBreakdowns','scoringVersion'])
+          && request.resource.data.matchdayId == matchdayId
+          && request.resource.data.playerId == playerId
+          && request.resource.data.points is number
+          && request.resource.data.points >= -100
+          && request.resource.data.points <= 200
+          && request.resource.data.played is bool;
+        allow delete: if admin();
+      }
+    }
+    match /scoreDrafts/{matchdayId}/scores/{playerId} {
+      allow read: if admin();
+      allow create, update: if admin()
+        && request.resource.data.keys().hasOnly(['matchdayId','playerId','points','played','updatedAt','source','manualOverride','reviewRequired','reviewReasons','apiFootballFixtureIds','positionAtGameweek','breakdown','fixtureBreakdowns','scoringVersion'])
+        && request.resource.data.matchdayId == matchdayId
+        && request.resource.data.playerId == playerId
+        && request.resource.data.points is number
+        && request.resource.data.points >= -100
+        && request.resource.data.points <= 200
+        && request.resource.data.played is bool;
+      allow delete: if admin();
+    }
+    match /footballTeams/{teamId} { allow read: if true; allow write: if false; }
+    match /footballFixtures/{fixtureId} {
+      allow read: if admin() || fixtureMatchdayPublished(fixtureId);
+      allow create, update, delete: if admin();
+      match /events/{eventId} {
+        allow read: if admin() || fixtureMatchdayPublished(fixtureId);
+        allow write: if false;
+      }
+      match /playerStats/{playerId} {
+        allow read: if admin() || fixtureMatchdayPublished(fixtureId);
+        allow create, update: if admin()
+          && request.resource.data.keys().hasOnly(['playerId','fixtureId','matchdayId','positionAtMatch','minutes','goals','assists','goalsConceded','saves','penaltiesSaved','penaltiesMissed','yellowCards','redCardType','ownGoals','clearances','blocks','interceptions','tackles','ballRecoveries','source','manualOverride','updatedAt','updatedBy','pointBreakdown','totalPoints','scoringVersion','calculatedAt'])
+          && request.resource.data.playerId == playerId
+          && request.resource.data.fixtureId == fixtureId
+          && request.resource.data.matchdayId == get(/databases/$(database)/documents/footballFixtures/$(fixtureId)).data.fantasyMatchdayId
+          && request.resource.data.positionAtMatch in ['GK','DEF','MID','FWD']
+          && request.resource.data.minutes is number
+          && request.resource.data.minutes >= 0
+          && request.resource.data.minutes <= 130
+          && request.resource.data.goals is number
+          && request.resource.data.goals >= 0
+          && request.resource.data.goals <= 99
+          && request.resource.data.assists is number
+          && request.resource.data.assists >= 0
+          && request.resource.data.assists <= 99
+          && request.resource.data.goalsConceded is number
+          && request.resource.data.goalsConceded >= 0
+          && request.resource.data.goalsConceded <= 99
+          && request.resource.data.saves is number
+          && request.resource.data.saves >= 0
+          && request.resource.data.saves <= 99
+          && request.resource.data.penaltiesSaved is number
+          && request.resource.data.penaltiesSaved >= 0
+          && request.resource.data.penaltiesSaved <= 99
+          && request.resource.data.penaltiesMissed is number
+          && request.resource.data.penaltiesMissed >= 0
+          && request.resource.data.penaltiesMissed <= 99
+          && request.resource.data.yellowCards is number
+          && request.resource.data.yellowCards >= 0
+          && request.resource.data.yellowCards <= 99
+          && request.resource.data.redCardType in ['none','straight','second-yellow']
+          && request.resource.data.ownGoals is number
+          && request.resource.data.ownGoals >= 0
+          && request.resource.data.ownGoals <= 99
+          && request.resource.data.clearances is number
+          && request.resource.data.clearances >= 0
+          && request.resource.data.clearances <= 99
+          && request.resource.data.blocks is number
+          && request.resource.data.blocks >= 0
+          && request.resource.data.blocks <= 99
+          && request.resource.data.interceptions is number
+          && request.resource.data.interceptions >= 0
+          && request.resource.data.interceptions <= 99
+          && request.resource.data.tackles is number
+          && request.resource.data.tackles >= 0
+          && request.resource.data.tackles <= 99
+          && request.resource.data.ballRecoveries is number
+          && request.resource.data.ballRecoveries >= 0
+          && request.resource.data.ballRecoveries <= 99
+          && request.resource.data.source == 'manual'
+          && request.resource.data.manualOverride == true
+          && request.resource.data.updatedBy == request.auth.uid;
+        allow delete: if admin();
+      }
+      match /playerBonuses/{playerId} {
+        allow read: if admin() || fixtureMatchdayPublished(fixtureId);
+        allow create, update: if admin()
+          && request.resource.data.keys().hasOnly(['playerId','fixtureId','matchdayId','bonusPoints','updatedAt','updatedBy'])
+          && request.resource.data.playerId == playerId
+          && request.resource.data.fixtureId == fixtureId
+          && request.resource.data.matchdayId == get(/databases/$(database)/documents/footballFixtures/$(fixtureId)).data.fantasyMatchdayId
+          && request.resource.data.bonusPoints is number
+          && request.resource.data.bonusPoints >= 0
+          && request.resource.data.bonusPoints <= 3
+          && request.resource.data.updatedBy == request.auth.uid;
+        allow delete: if admin();
+      }
+    }
+    match /publicFixtures/{fixtureId} { allow read: if true; allow write: if false; }
+    match /integrations/{document} {
+      allow read: if admin() && (document == 'goalApi' || document == 'apiFootball');
+      allow write: if false;
+    }
+    match /syncRuns/{runId} { allow read: if admin(); allow write: if false; }
+    // Ranking documents are never authoritative. The app derives totals from published scores and squads.
+    match /leaderboard/{uid} { allow read, write: if false; }
+    match /matchdayResults/{id} { allow read, write: if false; }
+    match /{document=**} { allow read, write: if false; }
+  }
+}

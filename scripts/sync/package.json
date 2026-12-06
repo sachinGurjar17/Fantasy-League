@@ -1,0 +1,20 @@
+{
+  "name": "isl-fantasy-goal-api-sync",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "discover": "tsx src/cli.ts discover",
+    "preview": "tsx src/cli.ts preview",
+    "apply": "tsx src/cli.ts apply",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "firebase-admin": "^13.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3"
+  }
+}

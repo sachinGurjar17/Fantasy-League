@@ -1,0 +1,14 @@
+node_modules
+dist
+.env
+.env.*
+!.env.example
+coverage
+scripts/sync/.env
+scripts/sync/.env.*
+!scripts/sync/.env.example
+scripts/sync/credentials/
+scripts/sync/.cache/
+*service-account*.json
+*adminsdk*.json
+serviceAccountKey*.json
