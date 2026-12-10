@@ -2,16 +2,25 @@ import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 
 import { ArrowLeft, ArrowRight, LogIn, Star } from 'lucide-react';
-import { createUserWithEmailAndPassword, signInWithEmailAndPassword } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut,
+} from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { auth, db, firebaseConfigured } from '../firebase';
+import {
+  isValidUsername,
+  normalizeUsernameInput,
+  resolveLoginIdentifierToEmail,
+  usernameToAuthEmail,
+} from '../lib/authIdentity';
 
 export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
   const register = mode === 'register';
   const pending = (() => {
     try {
       return JSON.parse(sessionStorage.getItem('touchline-pending-signup') || '{}') as {
-        email?: string;
         username?: string;
         name?: string;
       };
@@ -19,13 +28,15 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
       return {};
     }
   })();
-  const [email, setEmail] = useState(pending.email ?? ''),
+  const [loginId, setLoginId] = useState(pending.username ?? ''),
     [password, setPassword] = useState(''),
     [username, setUsername] = useState(pending.username ?? ''),
     [name, setName] = useState(pending.name ?? ''),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false);
   const navigate = useNavigate();
+  const completingSignedInSetup = Boolean(register && auth?.currentUser);
+
   const withTimeout = <T,>(promise: Promise<T>, label: string) =>
     new Promise<T>((resolve, reject) => {
       const timer = window.setTimeout(
@@ -48,6 +59,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
         },
       );
     });
+
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
@@ -55,36 +67,63 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
       setError('Add Firebase settings to .env.local to enable account access.');
       return;
     }
-    if (register && !/^[a-z0-9_]{3,20}$/.test(username)) {
+
+    if (register && !isValidUsername(username)) {
       setError('Choose a username with 3–20 lowercase letters, numbers or underscores.');
       return;
     }
+
     setBusy(true);
     try {
       if (register) {
+        const syntheticEmail = usernameToAuthEmail(username);
         let user =
-          auth.currentUser?.email?.toLowerCase() === email.toLowerCase() ? auth.currentUser : null;
+          auth.currentUser &&
+          (auth.currentUser.email?.toLowerCase() === syntheticEmail || completingSignedInSetup)
+            ? auth.currentUser
+            : null;
+
         if (!user) {
           try {
             user = (
               await withTimeout(
-                createUserWithEmailAndPassword(auth, email, password),
+                createUserWithEmailAndPassword(auth, syntheticEmail, password),
                 'Firebase Authentication',
               )
             ).user;
           } catch (err) {
             if ((err as { code?: string })?.code !== 'auth/email-already-in-use') throw err;
-            user = (
-              await withTimeout(
-                signInWithEmailAndPassword(auth, email, password),
-                'Firebase Authentication',
-              )
-            ).user;
+            // Allow resuming only if this account was just created and lacks a Firestore profile;
+            // otherwise treat as a taken username and do not sign in on the registration form.
+            let candidateUser;
+            try {
+              candidateUser = (
+                await withTimeout(
+                  signInWithEmailAndPassword(auth, syntheticEmail, password),
+                  'Firebase Authentication',
+                )
+              ).user;
+            } catch {
+              setError('That username is already taken. Choose another one or log in instead.');
+              return;
+            }
+            const existingCheck = await withTimeout(
+              getDoc(doc(db, 'users', candidateUser.uid)),
+              'Firestore profile check',
+            );
+            if (existingCheck.exists()) {
+              await signOut(auth).catch(() => undefined);
+              setError('That username is already taken. Log in instead.');
+              return;
+            }
+            user = candidateUser;
           }
         }
+
+        const profileEmail = user.email?.toLowerCase() || syntheticEmail;
         sessionStorage.setItem(
           'touchline-pending-signup',
-          JSON.stringify({ email, username, name }),
+          JSON.stringify({ username, name }),
         );
         const userRef = doc(db, 'users', user.uid),
           usernameRef = doc(db, 'usernames', username);
@@ -96,7 +135,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
             return;
           }
           setError(
-            `This account is already set up as @${String(existingProfile.data().username ?? '')}. Sign in with this email instead.`,
+            `This account is already set up as @${String(existingProfile.data().username ?? '')}. Log in instead.`,
           );
           return;
         }
@@ -113,8 +152,8 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
           batch.set(usernameRef, { uid: user.uid, username, createdAt: serverTimestamp() });
         batch.set(userRef, {
           username,
-          displayName: name,
-          email,
+          displayName: name.trim(),
+          email: profileEmail,
           role: 'user',
           createdAt: serverTimestamp(),
         });
@@ -123,15 +162,22 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
         } catch (err) {
           const detail = err instanceof Error ? err.message : '';
           setError(
-            `Your Firebase account is signed in, but Firestore could not finish setting up your profile. ${detail} Check that Firestore is enabled and the current firestore.rules are deployed. Fix the issue, choose a username, and submit again here; the existing account will be reused.`,
+            `Your account was created, but Firestore could not finish setting up your profile. ${detail} Fix the issue, choose your username, and submit again here; your account will be reused.`,
           );
           return;
         }
         sessionStorage.removeItem('touchline-pending-signup');
         navigate('/squad');
       } else {
+        const resolvedEmail = resolveLoginIdentifierToEmail(loginId);
+        if (!resolvedEmail) {
+          setError(
+            'Enter a valid username (3–20 letters, numbers or underscores) or a valid email address.',
+          );
+          return;
+        }
         const credential = await withTimeout(
-          signInWithEmailAndPassword(auth, email, password),
+          signInWithEmailAndPassword(auth, resolvedEmail, password),
           'Firebase Authentication',
         );
         try {
@@ -140,7 +186,13 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
             'Firestore profile check',
           );
           if (!profile.exists()) {
-            sessionStorage.setItem('touchline-pending-signup', JSON.stringify({ email }));
+            const fallbackHandle = loginId.includes('@')
+              ? ''
+              : normalizeUsernameInput(loginId).slice(0, 20);
+            sessionStorage.setItem(
+              'touchline-pending-signup',
+              JSON.stringify({ username: fallbackHandle }),
+            );
             navigate('/register');
             return;
           }
@@ -159,17 +211,20 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
         'auth/configuration-not-found':
           'Firebase Authentication is not configured for this project. Check the web config and enable Email/Password in Firebase Authentication.',
         'auth/operation-not-allowed':
-          'Email/Password sign-in is disabled. Enable it in Firebase Console → Authentication → Sign-in method.',
+          'Email/Password sign-in is disabled in Firebase Console → Authentication → Sign-in method (required for username sign-in).',
         'auth/network-request-failed':
           'Could not reach Firebase Authentication. Check your connection, project configuration and authorized domain.',
-        'auth/email-already-in-use': 'An account already exists for this email. Log in instead.',
-        'auth/invalid-credential': 'Email or password is incorrect.',
+        'auth/email-already-in-use': 'That username is already taken. Log in instead.',
+        'auth/invalid-credential': 'Username or password is incorrect.',
+        'auth/too-many-requests':
+          'Too many failed attempts. Please wait a few minutes before trying again.',
       };
       setError(friendly[code ?? ''] ?? message);
     } finally {
       setBusy(false);
     }
   };
+
   return (
     <div className="auth-layout">
       <div className="auth-aside">
@@ -200,9 +255,11 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
           <div className="eyebrow">{register ? 'JOIN THE LEAGUE' : 'GOOD TO HAVE YOU BACK'}</div>
           <h1>{register ? 'Create your team.' : 'Welcome back.'}</h1>
           <p>
-            {register ? 'Pick a username and claim your place.' : 'Log in to manage your squad.'}
+            {register
+              ? 'Pick a username and password to claim your place.'
+              : 'Log in with your username and password to manage your squad.'}
           </p>
-          {register && (
+          {register ? (
             <>
               <label>
                 Manager name
@@ -218,34 +275,35 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
                 Username
                 <input
                   required
+                  autoComplete="username"
                   value={username}
-                  onChange={(e) =>
-                    setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))
-                  }
+                  onChange={(e) => setUsername(normalizeUsernameInput(e.target.value))}
                   placeholder="e.g. arjun_fc"
                   minLength={3}
                   maxLength={20}
                 />
-                <small>3–20 characters · letters, numbers and underscores</small>
+                <small>3–20 characters · lowercase letters, numbers and underscores</small>
               </label>
             </>
+          ) : (
+            <label>
+              Username
+              <input
+                type="text"
+                required
+                autoComplete="username"
+                value={loginId}
+                onChange={(e) => setLoginId(e.target.value)}
+                placeholder="e.g. arjun_fc"
+              />
+              <small>Existing accounts signed up earlier with email can also enter their email here.</small>
+            </label>
           )}
-          <label>
-            Email address
-            <input
-              type="email"
-              required
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="you@example.com"
-            />
-          </label>
           <label>
             Password
             <input
               type="password"
-              required={auth?.currentUser?.email?.toLowerCase() !== email.toLowerCase()}
+              required={!completingSignedInSetup}
               minLength={6}
               autoComplete={register ? 'new-password' : 'current-password'}
               value={password}
@@ -258,7 +316,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
             {busy
               ? 'Connecting to Firebase…'
               : register
-                ? auth?.currentUser?.email?.toLowerCase() === email.toLowerCase()
+                ? completingSignedInSetup
                   ? 'Finish account setup'
                   : 'Create account'
                 : 'Log in'}{' '}

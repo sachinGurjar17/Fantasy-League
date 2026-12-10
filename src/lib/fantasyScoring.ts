@@ -26,6 +26,33 @@ export type SeasonRow = {
   deductionsByMatchday: Record<string, number>;
 };
 
+export type GameweekWinnerEntry = {
+  uid: string;
+  username: string;
+  points: number;
+  grossPoints: number;
+  transferDeduction: number;
+};
+
+export type GameweekWinnerSummary = {
+  matchdayId: string;
+  number: number;
+  name: string;
+  published?: string;
+  topScore: number | null;
+  winners: GameweekWinnerEntry[];
+  participantCount: number;
+};
+
+export type GameweekLeaderboardRow = {
+  uid: string;
+  username: string;
+  squadSize: number;
+  points: number;
+  grossPoints: number;
+  transferDeduction: number;
+};
+
 function resolveMatchdaySquad(
   uid: string,
   fallbackSquad: Squad,
@@ -132,4 +159,80 @@ export function calculateSeasonRows(
       };
     })
     .sort((a, b) => b.points - a.points || a.username.localeCompare(b.username));
+}
+
+/** Return ranked leaderboard rows for a single published gameweek (descending by net score). */
+export function getGameweekLeaderboardRows(
+  rows: SeasonRow[],
+  matchdayId: string,
+): GameweekLeaderboardRow[] {
+  return rows
+    .filter((row) => row.matchdays[matchdayId] !== undefined)
+    .map((row) => ({
+      uid: row.uid,
+      username: row.username,
+      squadSize: row.squadSize,
+      points: row.matchdays[matchdayId] ?? 0,
+      grossPoints: row.grossMatchdays[matchdayId] ?? row.matchdays[matchdayId] ?? 0,
+      transferDeduction: row.deductionsByMatchday[matchdayId] ?? 0,
+    }))
+    .sort(
+      (a, b) =>
+        b.points - a.points ||
+        b.grossPoints - a.grossPoints ||
+        a.username.localeCompare(b.username),
+    );
+}
+
+/** Compute the top manager(s) for each published gameweek, preserving ties. */
+export function computeGameweekWinners(
+  rows: SeasonRow[],
+  matchdays: Array<{ id: string; number: number; name: string; published?: string }>,
+): GameweekWinnerSummary[] {
+  return matchdays.map((md) => {
+    const gwRows = getGameweekLeaderboardRows(rows, md.id);
+    if (!gwRows.length) {
+      return {
+        matchdayId: md.id,
+        number: md.number,
+        name: md.name,
+        published: md.published,
+        topScore: null,
+        winners: [],
+        participantCount: 0,
+      };
+    }
+    const topScore = gwRows[0].points;
+    const winners = gwRows
+      .filter((row) => row.points === topScore)
+      .map(({ uid, username, points, grossPoints, transferDeduction }) => ({
+        uid,
+        username,
+        points,
+        grossPoints,
+        transferDeduction,
+      }));
+    return {
+      matchdayId: md.id,
+      number: md.number,
+      name: md.name,
+      published: md.published,
+      topScore,
+      winners,
+      participantCount: gwRows.length,
+    };
+  });
+}
+
+/** Return the overall season leader(s) from already-sorted season rows, preserving exact ties. */
+export function computeOverallWinners(rows: SeasonRow[]): {
+  topScore: number | null;
+  winners: SeasonRow[];
+} {
+  if (!rows.length) return { topScore: null, winners: [] };
+  const topScore = rows[0].points;
+  return {
+    topScore,
+    winners: rows.filter((row) => row.points === topScore),
+  };
 }

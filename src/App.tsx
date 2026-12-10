@@ -70,8 +70,26 @@ export default function App() {
     <AppShell session={session}>
       <Routes>
         <Route path="/" element={<Home session={session} />} />
-        <Route path="/login" element={<AuthPage mode="login" />} />
-        <Route path="/register" element={<AuthPage mode="register" />} />
+        <Route
+          path="/login"
+          element={
+            session.user && session.profile ? (
+              <Navigate to="/squad" replace />
+            ) : (
+              <AuthPage mode="login" />
+            )
+          }
+        />
+        <Route
+          path="/register"
+          element={
+            session.user && session.profile ? (
+              <Navigate to="/squad" replace />
+            ) : (
+              <AuthPage mode="register" />
+            )
+          }
+        />
         <Route
           path="/players"
           element={
@@ -104,7 +122,7 @@ export default function App() {
           path="/leaderboard"
           element={
             <SignedInOnly session={session} loading={authLoading}>
-              <Leaderboard />
+              <Leaderboard session={session} />
             </SignedInOnly>
           }
         />

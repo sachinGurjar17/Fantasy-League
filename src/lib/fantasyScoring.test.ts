@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_RULES } from '../types';
-import { calculateSeasonRows } from './fantasyScoring';
+import {
+  calculateSeasonRows,
+  computeGameweekWinners,
+  computeOverallWinners,
+  getGameweekLeaderboardRows,
+} from './fantasyScoring';
 import type { Squad } from '../types';
 const squad: Squad = {
   playerIds: [
@@ -156,5 +161,96 @@ describe('client-derived scoring', () => {
     expect(firstCalc[0].points).toBe(6); // 10 - 4
     expect(secondCalc[0].points).toBe(12); // 16 - 4 (not 16 - 8!)
     expect(secondCalc[0].transferDeduction).toBe(4);
+  });
+
+  it('computes per-gameweek winners and overall season winner accurately including ties and transfer hits', () => {
+    const u1Squad = squad;
+    const u2Squad: Squad = { ...squad, captainId: 'f2', viceCaptainId: 'f1' };
+    const u3Squad: Squad = { ...squad, captainId: 'm1', viceCaptainId: 'f1' };
+    const rows = calculateSeasonRows(
+      [
+        { uid: 'u1', username: 'alpha', squad: u1Squad },
+        { uid: 'u2', username: 'beta', squad: u2Squad },
+        { uid: 'u3', username: 'gamma', squad: u3Squad },
+      ],
+      {
+        gw_1: { f1: { points: 10, played: true }, f2: { points: 8, played: true }, m1: { points: 4, played: true } },
+        gw_2: { f1: { points: 5, played: true }, f2: { points: 12, played: true }, m1: { points: 4, played: true } },
+      },
+      DEFAULT_RULES,
+      {},
+      {
+        matchdayNumbers: { gw_1: 1, gw_2: 2 },
+        deductionsByMatchday: {
+          gw_1: { u1: 0, u2: 4, u3: 0 },
+          gw_2: { u1: 0, u2: 0, u3: 4 },
+        },
+      },
+    );
+
+    // GW1: u1 = 32 (f1*2+f2+m1), u2 = 30-4 = 26, u3 = 26 => winner alpha (32)
+    // GW2: u1 = 26, u2 = 33 (f1+f2*2+m1), u3 = 25-4 = 21 => winner beta (33)
+    // Overall: beta = 26+33 = 59, alpha = 32+26 = 58, gamma = 47 => overall winner beta
+    const gwWinners = computeGameweekWinners(rows, [
+      { id: 'gw_2', number: 2, name: 'Gameweek 2', published: '2026-12-10' },
+      { id: 'gw_1', number: 1, name: 'Gameweek 1', published: '2026-12-03' },
+    ]);
+    expect(gwWinners[0].matchdayId).toBe('gw_2');
+    expect(gwWinners[0].winners.map((w) => w.username)).toEqual(['beta']);
+    expect(gwWinners[0].topScore).toBe(33);
+    expect(gwWinners[1].winners.map((w) => w.username)).toEqual(['alpha']);
+    expect(gwWinners[1].topScore).toBe(32);
+
+    const overall = computeOverallWinners(rows);
+    expect(overall.topScore).toBe(59);
+    expect(overall.winners.map((w) => w.username)).toEqual(['beta']);
+
+    const gw1Table = getGameweekLeaderboardRows(rows, 'gw_1');
+    expect(gw1Table.map((r) => `${r.username}:${r.points}:${r.transferDeduction}`)).toEqual([
+      'alpha:32:0',
+      'beta:26:4',
+      'gamma:26:0',
+    ]);
+  });
+
+  it('allows negative gameweek and overall scores when transfer hits exceed gross points', () => {
+    const rows = calculateSeasonRows(
+      [
+        { uid: 'u1', username: 'zero_plus_hit', squad },
+        { uid: 'u2', username: 'two_plus_double_hit', squad: { ...squad, captainId: 'f2' } },
+      ],
+      {
+        gw_9: {
+          f1: { points: 0, played: true },
+          f2: { points: 1, played: true },
+        },
+      },
+      DEFAULT_RULES,
+      {},
+      {
+        matchdayNumbers: { gw_9: 9 },
+        deductionsByMatchday: {
+          gw_9: { u1: 4, u2: 8 },
+        },
+      },
+    );
+
+    // u1: 1 gross (f1*2=0, f2=1) - 4 hit = -3; u2: 2 gross (f2*2=2) - 8 hit = -6
+    expect(rows[0].username).toBe('zero_plus_hit');
+    expect(rows[0].grossPoints).toBe(1);
+    expect(rows[0].transferDeduction).toBe(4);
+    expect(rows[0].points).toBe(-3);
+    expect(rows[1].points).toBe(-6);
+    expect(rows[1].matchdays.gw_9).toBe(-6);
+
+    const zeroGrossRows = calculateSeasonRows(
+      [{ uid: 'u1', username: 'zero_gross', squad }],
+      { gw_9: { f1: { points: 0, played: true } } },
+      DEFAULT_RULES,
+      {},
+      { matchdayNumbers: { gw_9: 9 }, deductionsByMatchday: { gw_9: { u1: 4 } } },
+    );
+    expect(zeroGrossRows[0].points).toBe(-4);
+    expect(zeroGrossRows[0].matchdays.gw_9).toBe(-4);
   });
 });

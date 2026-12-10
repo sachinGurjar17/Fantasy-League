@@ -237,6 +237,7 @@ export async function applyImportPlan(db: Firestore, plan: ImportPlan): Promise<
     for (const gameweek of gameweeks) {
       const existing = existingMatchdaysById.get(gameweek.id);
       const firstKickoff = Timestamp.fromDate(new Date(gameweek.startAt));
+      const fplDeadline = Timestamp.fromMillis(firstKickoff.toMillis() - 90 * 60 * 1000);
       const lastKickoff = Timestamp.fromDate(new Date(gameweek.endAt));
       operations.push({
         ref: db.doc(`matchdays/${gameweek.id}`),
@@ -250,7 +251,7 @@ export async function applyImportPlan(db: Firestore, plan: ImportPlan): Promise<
           endAt: lastKickoff,
           ...(existing?.deadlineSource === 'manual' && existing.deadline
             ? {}
-            : { deadline: firstKickoff, deadlineSource: 'fixture-sync' }),
+            : { deadline: fplDeadline, deadlineSource: 'fixture-sync' }),
           ...(!existing ? { status: 'draft', createdAt: FieldValue.serverTimestamp() } : {}),
           updatedAt: FieldValue.serverTimestamp(),
         },

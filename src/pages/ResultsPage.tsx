@@ -1,169 +1,76 @@
-import { useEffect, useState } from 'react';
-import { Check, Target } from 'lucide-react';
-import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
+import { useEffect, useMemo, useState } from 'react';
+import { Check, Target, Trophy } from 'lucide-react';
 import { db } from '../firebase';
-import { type Squad } from '../types';
-import { calculateSeasonRows } from '../lib/fantasyScoring';
-import { normalizeSeasonRules, snapshotRules } from '../lib/seasonConfig';
+import {
+  computeGameweekWinners,
+  getGameweekLeaderboardRows,
+  type SeasonRow,
+} from '../lib/fantasyScoring';
+import {
+  fetchLeagueScoringSnapshot,
+  type PlayerAggregateStats,
+  type PublishedMatchdayData,
+} from '../lib/publishedScoringQueries';
+import { usePlayerPool } from '../hooks/usePlayerPool';
 import { PageTitle } from '../components/PageTitle';
 import { LeaderboardTable } from '../components/LeaderboardTable';
+import { PlayerGameweekPointsTable } from '../components/PlayerGameweekPointsTable';
 
 export function Results() {
-  const [rows, setRows] = useState<
-    Array<{
-      uid: string;
-      username: string;
-      points: number;
-      squadSize: number;
-      transferDeduction?: number;
-    }>
-  >([]);
-  const [matchday, setMatchday] = useState<{ name: string; published: string } | null>(null);
+  const { players } = usePlayerPool();
+  const [seasonRows, setSeasonRows] = useState<SeasonRow[]>([]);
+  const [matchdays, setMatchdays] = useState<PublishedMatchdayData[]>([]);
+  const [playerStatsById, setPlayerStatsById] = useState<Record<string, PlayerAggregateStats>>({});
+  const [selectedMatchdayId, setSelectedMatchdayId] = useState('');
   const [loading, setLoading] = useState(Boolean(db));
   const [error, setError] = useState('');
+
   useEffect(() => {
     if (!db) return;
     const firestore = db;
     let live = true;
     setLoading(true);
-    const load = async () => {
-      try {
-        const [matchdaySnap, squadSnap, configSnap] = await Promise.all([
-          getDocs(query(collection(firestore, 'matchdays'), where('status', '==', 'published'))),
-          getDocs(query(collection(firestore, 'squads'), where('published', '==', true))),
-          getDoc(doc(firestore, 'config', 'season')),
-        ]);
-        if (!matchdaySnap.size) {
-          if (live) {
-            setRows([]);
-            setMatchday(null);
-          }
-          return;
-        }
-        const sortedPublished = [...matchdaySnap.docs].sort(
-          (a, b) => Number(b.data().number ?? 0) - Number(a.data().number ?? 0),
+    fetchLeagueScoringSnapshot(firestore)
+      .then((snapshot) => {
+        if (!live) return;
+        setSeasonRows(snapshot.seasonRows);
+        setMatchdays(snapshot.matchdays);
+        setPlayerStatsById(snapshot.playerStatsById);
+        setSelectedMatchdayId((prev) =>
+          snapshot.matchdays.some((m) => m.id === prev) ? prev : (snapshot.matchdays[0]?.id ?? ''),
         );
-        const md = sortedPublished[0];
-        const [scores, transfers, ...snapshotResults] = await Promise.all([
-          getDocs(collection(firestore, 'matchdays', md.id, 'scores')),
-          getDocs(collection(firestore, 'matchdays', md.id, 'transfers')),
-          ...sortedPublished.map(async (publishedMd) => ({
-            id: publishedMd.id,
-            number: Number(publishedMd.data().number ?? 0),
-            docs: (await getDocs(collection(firestore, 'matchdays', publishedMd.id, 'squads'))).docs,
-          })),
-        ]);
-        const scoreMap: Record<
-          string,
-          { points: number; played: boolean; position?: 'GK' | 'DEF' | 'MID' | 'FWD' }
-        > = {};
-        scores.docs.forEach((d) => {
-          const v = d.data();
-          if (typeof v.points === 'number' && typeof v.played === 'boolean')
-            scoreMap[d.id] = {
-              points: v.points,
-              played: v.played,
-              ...(v.positionAtGameweek ? { position: v.positionAtGameweek } : {}),
-            };
-        });
-        if (!Object.keys(scoreMap).length) {
-          if (live) {
-            setRows([]);
-            setMatchday(null);
-          }
-          return;
-        }
-        const cfg = configSnap.data() ?? {};
-        const rules = normalizeSeasonRules(cfg);
-        const rulesByMatchday = {
-          [md.id]: snapshotRules(md.data().rulesSnapshot, rules),
-        };
-        const matchdayNumbers = Object.fromEntries(
-          snapshotResults.map((item) => [item.id, item.number]),
-        );
-        const squadsByMatchday = Object.fromEntries(
-          snapshotResults.map((item) => [
-            item.id,
-            Object.fromEntries(
-              item.docs
-                .filter((d) => d.data().published === true && Array.isArray(d.data().playerIds))
-                .map((d) => [d.id, d.data() as Squad]),
-            ),
-          ]),
-        );
-        const deductionsByMatchday: Record<string, Record<string, number>> = {
-          [md.id]: Object.fromEntries(
-            transfers.docs
-              .filter((d) => typeof d.data().pointsDeduction === 'number' && d.data().pointsDeduction > 0)
-              .map((d) => [d.id, Number(d.data().pointsDeduction)]),
-          ),
-        };
-        const initialMatchdayNumberByUid: Record<string, number> = {};
-        const squads = squadSnap.docs
-          .map((d) => {
-            const data = d.data();
-            if (typeof data.initialMatchdayNumber === 'number') {
-              initialMatchdayNumberByUid[d.id] = data.initialMatchdayNumber;
-            }
-            return {
-              uid: d.id,
-              squad: data as Squad,
-              username: String(data.username ?? '').trim(),
-            };
-          })
-          .filter((squad) => squad.username);
-        const calculated = calculateSeasonRows(
-          squads,
-          { [md.id]: scoreMap },
-          rules,
-          rulesByMatchday,
-          {
-            squadsByMatchday,
-            deductionsByMatchday,
-            matchdayNumbers,
-            initialMatchdayNumberByUid,
-          },
-        )
-          .filter((r) => md.id in r.matchdays)
-          .map((r) => ({
-            uid: r.uid,
-            username: r.username,
-            points: r.matchdays[md.id] ?? 0,
-            squadSize: r.squadSize,
-            transferDeduction: r.deductionsByMatchday[md.id] ?? 0,
-          }));
-        if (live) {
-          setRows(calculated);
-          setMatchday({
-            name: String(md.data().name ?? `Gameweek ${md.data().number}`),
-            published:
-              md
-                .data()
-                .publishedAt?.toDate?.()
-                .toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) ??
-              'Published',
-          });
-        }
-      } catch (e) {
+      })
+      .catch((e) => {
         console.error('Could not calculate gameweek results', e);
         if (live) setError('Could not load published gameweek results.');
-      } finally {
+      })
+      .finally(() => {
         if (live) setLoading(false);
-      }
-    };
-    void load();
+      });
     return () => {
       live = false;
     };
   }, []);
+
+  const selectedMatchday =
+    matchdays.find((m) => m.id === selectedMatchdayId) ?? matchdays[0] ?? null;
+  const rows = useMemo(
+    () => (selectedMatchday ? getGameweekLeaderboardRows(seasonRows, selectedMatchday.id) : []),
+    [seasonRows, selectedMatchday],
+  );
+  const gwSummary = useMemo(() => {
+    if (!selectedMatchday) return null;
+    return computeGameweekWinners(seasonRows, [selectedMatchday])[0] ?? null;
+  }, [seasonRows, selectedMatchday]);
+
   return (
     <div className="container page">
       <PageTitle
         eyebrow="PUBLISHED MATCHDAY RESULTS"
         title="The points are in."
-        desc="Fantasy totals are derived in your browser from published player scores and saved squads."
+        desc="Inspect each published gameweek's manager standings, gameweek winner, and how every player earned points."
       />
-      {matchday ? (
+      {selectedMatchday ? (
         <div className="results-photo-strip">
           <img src="/images/isl/isl4.jpeg" alt="ISL champions celebrate with their trophy" />
           <div className="results-photo-shade" />
@@ -172,12 +79,47 @@ export function Results() {
               <span className="pill">
                 <Check size={13} /> PUBLISHED
               </span>
-              <h2>{matchday.name}</h2>
+              <h2>{selectedMatchday.name}</h2>
             </div>
-            <span>{loading ? 'Calculating…' : matchday.published}</span>
+            <div className="results-header-right">
+              {matchdays.length > 1 && (
+                <select
+                  aria-label="Select published gameweek"
+                  value={selectedMatchday.id}
+                  onChange={(e) => setSelectedMatchdayId(e.target.value)}
+                >
+                  {matchdays.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} · {m.published}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <span>{loading ? 'Calculating…' : selectedMatchday.published}</span>
+            </div>
           </div>
         </div>
       ) : null}
+
+      {gwSummary && gwSummary.winners.length > 0 && (
+        <div className="results-winner-banner">
+          <Trophy size={18} />
+          <div>
+            <strong>
+              {selectedMatchday?.name} Winner
+              {gwSummary.winners.length > 1 ? 's' : ''}:{' '}
+              {gwSummary.winners.map((w) => w.username).join(' & ')}
+            </strong>
+            <span>
+              {gwSummary.topScore} net pts
+              {gwSummary.winners.length === 1 && gwSummary.winners[0].transferDeduction > 0
+                ? ` (${gwSummary.winners[0].grossPoints} gross − ${gwSummary.winners[0].transferDeduction} transfer hit)`
+                : ''}
+            </span>
+          </div>
+        </div>
+      )}
+
       {error ? (
         <div className="empty-data-state" role="status">
           {error}
@@ -189,17 +131,37 @@ export function Results() {
           No published gameweek results are available yet.
         </div>
       ) : null}
+
+      {selectedMatchday && (
+        <section className="results-player-breakdown-card">
+          <div className="card-heading">
+            <div>
+              <h3>{selectedMatchday.name} · Player points breakdown</h3>
+              <p>
+                See how each player earned points in {selectedMatchday.name} and how it adds to their
+                overall season score.
+              </p>
+            </div>
+          </div>
+          <PlayerGameweekPointsTable
+            players={players}
+            matchdayScores={selectedMatchday.scoresByPlayer}
+            playerTotalsById={playerStatsById}
+            matchdayLabel={selectedMatchday.name}
+          />
+        </section>
+      )}
+
       <div className="result-info">
         <Target size={18} />
         <p>
           <b>How the scores work</b>
           <br />
-          Each player has a published base score. Eligible bench players replace starters who play
-          zero minutes while keeping a valid formation. Captain and vice-captain multipliers are
-          applied in the browser; the vice-captain scores 2× only when the captain plays zero
-          minutes. Any extra transfer deductions (−4 points per transfer beyond your free
-          allowance) are subtracted from your gameweek total. These totals are not
-          server-authoritative and are never stored as rankings.
+          Each player has a published base score calculated from official match stats. Eligible bench
+          players replace starters who play zero minutes while keeping a valid formation. Captain
+          and vice-captain multipliers (2×) are applied cleanly; the vice-captain scores 2× only when
+          the captain plays zero minutes. Extra transfer deductions (−4 points per extra transfer) are
+          subtracted from your gameweek total.
         </p>
       </div>
     </div>

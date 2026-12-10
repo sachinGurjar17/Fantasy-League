@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Calculator, Check, Download, FileUp, Save } from 'lucide-react';
+import { Check, Copy, Download, FileUp } from 'lucide-react';
 import {
   collection,
   deleteField,
@@ -27,12 +27,15 @@ import {
   calculatePlayerMatchPoints,
   type GameweekPlayerScore,
 } from '../../lib/footballScoring';
-import { isCompletedFixture } from '../../lib/gameweeks';
+import { buildGameweeks } from '../../lib/gameweeks';
 import { createCsv, parseCsv, PLAYER_STATS_CSV_COLUMNS } from '../../lib/playerStatsCsv';
 
 type Fixture = {
   id: string;
   fantasyMatchdayId?: string;
+  gameweekNumber?: number;
+  round?: string;
+  season?: string;
   date?: string;
   status?: string;
   homeTeamName?: string;
@@ -101,25 +104,6 @@ const numberFields = [
   'ballRecoveries',
   'bonusPoints',
 ] as const;
-type NumberField = (typeof numberFields)[number];
-
-const fieldLabels: Record<NumberField, string> = {
-  minutes: 'MIN',
-  goals: 'G',
-  assists: 'A',
-  goalsConceded: 'GC',
-  saves: 'SV',
-  penaltiesSaved: 'PS',
-  penaltiesMissed: 'PM',
-  yellowCards: 'YC',
-  ownGoals: 'OG',
-  clearances: 'CLR',
-  blocks: 'BLK',
-  interceptions: 'INT',
-  tackles: 'TKL',
-  ballRecoveries: 'REC',
-  bonusPoints: 'BPS',
-};
 
 function normalizeClub(value?: string) {
   return (value ?? '')
@@ -127,7 +111,7 @@ function normalizeClub(value?: string) {
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/north east/g, 'northeast')
-    .replace(/\b(fc|sc|super giant)\b/g, '')
+    .replace(/\b(fc|sc|sg|ac|afc|super giant|sporting|club)\b/g, '')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 }
@@ -180,62 +164,158 @@ function parseStats(
   return parsed;
 }
 
+const CHATGPT_PROMPT_TEMPLATE = `Fill this TOUCHLINE ISL Fantasy player-stats CSV using official match data.
+Rules:
+1. Keep header row and all ID/identity columns unchanged: player_id, fixture_id, player_name, team_name, player_position, match_date, home_team, away_team.
+2. Fill EVERY stat cell with a whole number >= 0 (enter 0 if the event did not happen or player did not play):
+   minutes (0-130), goals, assists, goals_conceded (while on pitch), saves, penalties_saved, penalties_missed, yellow_cards, own_goals, clearances, blocks, interceptions, tackles, ball_recoveries, bonus_points (0, 1, 2, or 3).
+3. For red_card_type, enter strictly one of: none, straight, second-yellow. (For a second yellow dismissal, put 1 in yellow_cards and second-yellow in red_card_type.)
+4. Return the completed table as a downloadable CSV file with exact column order preserved.`;
+
+export type GameweekMatchProgress = {
+  importedMatches: number;
+  totalMatches: number;
+};
+
+/** Unified gameweek & per-match CSV export/import panel for calculating fantasy scores. */
 export function FixtureStatsPanel({
   matchdayId,
+  matchdayNumber,
+  matchdayName,
+  matchdaySeason,
+  matchdayStartAtIso,
   published,
   playersList,
+  onMatchProgress,
   onCalculated,
 }: {
   matchdayId: string;
+  matchdayNumber?: number;
+  matchdayName?: string;
+  matchdaySeason?: string;
+  matchdayStartAtIso?: string;
   published: boolean;
   playersList: Player[];
-  onCalculated: (scores: Record<string, GameweekPlayerScore>) => Promise<void>;
+  onMatchProgress?: (progress: GameweekMatchProgress) => void;
+  onCalculated: (
+    scores: Record<string, GameweekPlayerScore>,
+    meta: GameweekMatchProgress,
+  ) => Promise<void>;
 }) {
   const [fixtures, setFixtures] = useState<Fixture[]>([]);
-  const [selectedFixtureId, setSelectedFixtureId] = useState('');
-  const [values, setValues] = useState<Record<string, PlayerMatchStats>>({});
+  const [exportScope, setExportScope] = useState<string>('ALL');
+  const [importedFixtureCounts, setImportedFixtureCounts] = useState<Record<string, number>>({});
   const [scoring, setScoring] = useState<FootballScoring>(DEFAULT_FOOTBALL_SCORING);
   const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [calculating, setCalculating] = useState(false);
   const [previewRows, setPreviewRows] = useState<CsvPreviewRow[]>([]);
   const [csvFileName, setCsvFileName] = useState('');
   const [importing, setImporting] = useState(false);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [notice, setLocalNotice] = useState('');
   const csvInput = useRef<HTMLInputElement>(null);
+
+  const bonusPointOptions = useMemo(
+    () =>
+      [...new Set([0, ...Object.values(scoring.bonusPointsByRank)])].sort(
+        (left, right) => right - left,
+      ),
+    [scoring.bonusPointsByRank],
+  );
+
+  async function refreshImportedCounts(firestore: NonNullable<typeof db>, rows: Fixture[]) {
+    const counts: Record<string, number> = {};
+    await Promise.all(
+      rows.map(async (fixture) => {
+        const snap = await getDocs(collection(firestore, 'footballFixtures', fixture.id, 'playerStats'));
+        counts[fixture.id] = snap.size;
+      }),
+    );
+    setImportedFixtureCounts(counts);
+    const eligible = rows.filter((fixture) => fixture.status?.toUpperCase() !== 'CANCELLED');
+    const importedMatches = eligible.filter((fixture) => (counts[fixture.id] ?? 0) > 0).length;
+    onMatchProgress?.({ importedMatches, totalMatches: eligible.length });
+  }
 
   useEffect(() => {
     setPreviewRows([]);
     setCsvFileName('');
     setLocalNotice('');
+    setExportScope('ALL');
     if (!db || !matchdayId) {
       setFixtures([]);
-      setSelectedFixtureId('');
+      setImportedFixtureCounts({});
       return;
     }
+    const firestore = db;
     let active = true;
     setLoading(true);
     Promise.all([
       getDocs(
-        query(collection(db, 'footballFixtures'), where('fantasyMatchdayId', '==', matchdayId)),
+        query(collection(firestore, 'footballFixtures'), where('fantasyMatchdayId', '==', matchdayId)),
       ),
-      getDoc(doc(db, 'config', 'footballScoring')),
+      getDoc(doc(firestore, 'config', 'footballScoring')),
     ])
-      .then(([fixtureSnapshot, scoringSnapshot]) => {
+      .then(async ([fixtureSnapshot, scoringSnapshot]) => {
         if (!active) return;
-        const rows = fixtureSnapshot.docs
+        let rows = fixtureSnapshot.docs
           .map((snapshot) => ({ id: snapshot.id, ...snapshot.data() }) as Fixture)
           .sort((left, right) => (left.date ?? '').localeCompare(right.date ?? ''));
+
+        // Fallback if fixtures use gameweekNumber or inferred calendar-week grouping
+        // (for instance when a manual matchday ID differs from fixture.fantasyMatchdayId).
+        if (!rows.length) {
+          const allFixturesSnap = await getDocs(collection(firestore, 'footballFixtures'));
+          if (!active) return;
+          const allFixtures = allFixturesSnap.docs.map(
+            (snapshot) => ({ id: snapshot.id, ...snapshot.data() }) as Fixture,
+          );
+          const targetSeason =
+            matchdaySeason ||
+            [...new Set(allFixtures.map((f) => f.season).filter(Boolean))].sort(
+              (a, b) => Number(b!.slice(0, 4)) - Number(a!.slice(0, 4)) || b!.localeCompare(a!),
+            )[0];
+          const scopedFixtures = targetSeason
+            ? allFixtures.filter((f) => !f.season || f.season === targetSeason)
+            : allFixtures;
+          const byIdOrNumber = scopedFixtures.filter(
+            (f) =>
+              f.fantasyMatchdayId === matchdayId ||
+              (matchdayNumber !== undefined &&
+                matchdayNumber > 0 &&
+                f.gameweekNumber === matchdayNumber),
+          );
+          if (byIdOrNumber.length) {
+            rows = byIdOrNumber;
+          } else {
+            const validDated = scopedFixtures.filter(
+              (f) => f.date && Number.isFinite(Date.parse(f.date)),
+            );
+            const weeks = buildGameweeks(validDated, targetSeason ?? '');
+            const matchedWeek = weeks.find(
+              (w) => w.id === matchdayId || (matchdayNumber !== undefined && w.number === matchdayNumber),
+            );
+            if (matchedWeek) {
+              rows = matchedWeek.fixtures;
+            } else if (matchdayStartAtIso && Number.isFinite(Date.parse(matchdayStartAtIso))) {
+              const startMs = Date.parse(matchdayStartAtIso) - 12 * 60 * 60 * 1000;
+              const endMs = Date.parse(matchdayStartAtIso) + 6 * 24 * 60 * 60 * 1000;
+              rows = validDated.filter((f) => {
+                const t = Date.parse(f.date!);
+                return t >= startMs && t <= endMs;
+              });
+            }
+          }
+          rows = [...rows].sort((left, right) => (left.date ?? '').localeCompare(right.date ?? ''));
+        }
+
         setFixtures(rows);
-        setSelectedFixtureId((current) =>
-          rows.some((fixture) => fixture.id === current) ? current : (rows[0]?.id ?? ''),
-        );
         setScoring(
           normalizeFootballScoring(scoringSnapshot.exists() ? scoringSnapshot.data() : {}),
         );
+        await refreshImportedCounts(firestore, rows);
       })
       .catch((error) => {
-        console.error('Could not load fixtures for scoring', error);
+        console.error('Could not load fixtures for CSV scoring', error);
         if (active)
           setLocalNotice('Could not load the fixtures or scoring settings for this gameweek.');
       })
@@ -245,96 +325,18 @@ export function FixtureStatsPanel({
     return () => {
       active = false;
     };
-  }, [matchdayId]);
+  }, [matchdayId, matchdayNumber, matchdaySeason, matchdayStartAtIso]);
 
-  const selectedFixture = fixtures.find((fixture) => fixture.id === selectedFixtureId);
-  const bonusPointOptions = useMemo(
-    () =>
-      [...new Set([0, ...Object.values(scoring.bonusPointsByRank)])].sort(
-        (left, right) => right - left,
-      ),
-    [scoring.bonusPointsByRank],
-  );
-  const fixturePlayers = useMemo(() => {
-    if (!selectedFixture) return [];
-    const home = normalizeClub(selectedFixture.homeTeamName);
-    const away = normalizeClub(selectedFixture.awayTeamName);
-    return playersList
-      .filter((player) => {
-        const club = normalizeClub(player.club);
-        return player.active && (club === home || club === away);
-      })
-      .sort(
-        (left, right) => left.club.localeCompare(right.club) || left.name.localeCompare(right.name),
-      );
-  }, [playersList, selectedFixture]);
+  function downloadCsvTemplate() {
+    const nonCancelled = fixtures.filter((fixture) => fixture.status?.toUpperCase() !== 'CANCELLED');
+    const targetFixtures =
+      exportScope === 'ALL'
+        ? nonCancelled
+        : exportScope === 'PENDING'
+          ? nonCancelled.filter((fixture) => (importedFixtureCounts[fixture.id] ?? 0) === 0)
+          : nonCancelled.filter((fixture) => fixture.id === exportScope);
 
-  useEffect(() => {
-    if (!db || !selectedFixtureId || !matchdayId) {
-      setValues({});
-      return;
-    }
-    let active = true;
-    setLoading(true);
-    Promise.all([
-      getDocs(collection(db, 'footballFixtures', selectedFixtureId, 'playerStats')),
-      getDocs(collection(db, 'footballFixtures', selectedFixtureId, 'playerBonuses')),
-    ])
-      .then(([snapshot, bonusSnapshot]) => {
-        if (!active) return;
-        const bonuses = Object.fromEntries(bonusSnapshot.docs.map((row) => [row.id, row.data()]));
-        const byId: Record<string, PlayerMatchStats> = {};
-        snapshot.docs.forEach((row) => {
-          const player = playersList.find((candidate) => candidate.id === row.id);
-          if (player)
-            byId[row.id] = parseStats(
-              { ...row.data(), ...bonuses[row.id] },
-              player,
-              selectedFixtureId,
-              matchdayId,
-            );
-        });
-        setValues(byId);
-      })
-      .catch((error) => {
-        console.error('Could not load fixture player statistics', error);
-        if (active) setLocalNotice('Could not load the saved player statistics for this fixture.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [selectedFixtureId, matchdayId, playersList]);
-
-  function playerStats(player: Player) {
-    return values[player.id] ?? makeBlankStats(player, selectedFixtureId, matchdayId);
-  }
-
-  function updateNumber(player: Player, field: NumberField, value: number) {
-    setValues((previous) => ({
-      ...previous,
-      [player.id]: { ...playerStats(player), [field]: value },
-    }));
-  }
-
-  function updateRedCard(player: Player, redCardType: RedCardType) {
-    setValues((previous) => ({
-      ...previous,
-      [player.id]: { ...playerStats(player), redCardType },
-    }));
-  }
-
-  function updatePosition(player: Player, positionAtMatch: Position) {
-    setValues((previous) => ({
-      ...previous,
-      [player.id]: { ...playerStats(player), positionAtMatch },
-    }));
-  }
-
-  function downloadGameweekTemplate() {
-    const rows = fixtures.flatMap((fixture) => {
+    const rows = targetFixtures.flatMap((fixture) => {
       const home = normalizeClub(fixture.homeTeamName);
       const away = normalizeClub(fixture.awayTeamName);
       const matchingPlayers = playersList
@@ -362,22 +364,57 @@ export function FixtureStatsPanel({
       });
     });
 
+    if (!rows.length) {
+      const teamNames = targetFixtures
+        .flatMap((f) => [f.homeTeamName, f.awayTeamName])
+        .filter(Boolean)
+        .join(', ');
+      setLocalNotice(
+        teamNames
+          ? `No active roster players matched the clubs in ${matchdayName ?? matchdayId} (${teamNames}). Check player club names in Admin → Players.`
+          : 'No active roster players matched the selected export scope.',
+      );
+      return;
+    }
+
+    const scopeSlug =
+      exportScope === 'ALL'
+        ? 'all-matches'
+        : exportScope === 'PENDING'
+          ? 'pending-matches'
+          : targetFixtures[0]
+          ? `${normalizeClub(targetFixtures[0].homeTeamName)}-vs-${normalizeClub(targetFixtures[0].awayTeamName)}`.replace(
+              /\s+/g,
+              '-',
+            )
+          : exportScope;
+
     const blob = new Blob(['\uFEFF', createCsv(PLAYER_STATS_CSV_COLUMNS, rows)], {
       type: 'text/csv;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `touchline-${matchdayId}-player-stats-template.csv`;
+    link.download = `touchline-${matchdayId}-${scopeSlug}-stats-template.csv`;
     link.click();
     URL.revokeObjectURL(url);
     setLocalNotice(
-      `Downloaded a template with ${rows.length} player-fixture rows. Fill every statistics column; enter 0 where an event did not occur.`,
+      `Exported ${rows.length} player-fixture rows (${targetFixtures.length} ${targetFixtures.length === 1 ? 'match' : 'matches'}). Give this CSV to ChatGPT to fill stats, then import the completed file back here.`,
     );
   }
 
+  async function copyPromptForChatGpt() {
+    try {
+      await navigator.clipboard.writeText(CHATGPT_PROMPT_TEMPLATE);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 2500);
+    } catch {
+      setLocalNotice(CHATGPT_PROMPT_TEMPLATE);
+    }
+  }
+
   async function previewCsvFile(file?: File) {
-    if (!file || !db || published) return;
+    if (!file || !db) return;
     const firestore = db;
     setImporting(true);
     setLocalNotice('');
@@ -405,8 +442,8 @@ export function FixtureStatsPanel({
           const columnIndex = headers.indexOf(column);
           return columnIndex >= 0 ? (cells[columnIndex] ?? '') : '';
         };
-        const playerId = value('player_id');
-        const fixtureId = value('fixture_id');
+        const playerId = value('player_id').trim();
+        const fixtureId = value('fixture_id').trim();
         const player = playerById.get(playerId);
         const fixture = fixtureById.get(fixtureId);
         const errors: string[] = [];
@@ -422,8 +459,6 @@ export function FixtureStatsPanel({
           errors.push('Duplicate player_id + fixture_id row.');
         if (playerId && fixtureId) seen.add(key);
 
-        if (fixture && fixture.fantasyMatchdayId !== matchdayId)
-          errors.push('Fixture is not linked to the selected gameweek.');
         if (player && fixture) {
           const home = normalizeClub(fixture.homeTeamName);
           const away = normalizeClub(fixture.awayTeamName);
@@ -520,10 +555,14 @@ export function FixtureStatsPanel({
             ? `${fixture.homeTeamName ?? 'Home'} vs ${fixture.awayTeamName ?? 'Away'}${csvDate(fixture.date) ? ` · ${csvDate(fixture.date).slice(0, 10)}` : ''}`
             : `Unknown fixture (${fixtureId || 'missing ID'})`,
           statsSummary: [
-            ...Object.keys(csvNumberFields).map(
-              (column) => `${column}=${value(column).trim() || '—'}`,
-            ),
-            `red_card_type=${value('red_card_type').trim() || '—'}`,
+            `min=${value('minutes').trim() || '—'}`,
+            `g=${value('goals').trim() || '—'}`,
+            `a=${value('assists').trim() || '—'}`,
+            `gc=${value('goals_conceded').trim() || '—'}`,
+            `sv=${value('saves').trim() || '—'}`,
+            `bps=${value('bonus_points').trim() || '—'}`,
+            `yc=${value('yellow_cards').trim() || '—'}`,
+            `rc=${value('red_card_type').trim() || '—'}`,
           ].join(' · '),
           stats,
           breakdown,
@@ -551,16 +590,28 @@ export function FixtureStatsPanel({
           for (const row of bonusesSnapshot.docs) existingKeys.add(`${row.id}\u0000${fixtureId}`);
         }),
       );
-      const rows = staged.map((row) => ({
-        ...row,
-        existing: existingKeys.has(`${row.playerId}\u0000${row.fixtureId}`),
-      }));
+      const rows = staged
+        .map((row) => ({
+          ...row,
+          existing: existingKeys.has(`${row.playerId}\u0000${row.fixtureId}`),
+        }))
+        // Surface flagged rows and point-scoring players at the top of the preview.
+        .sort((a, b) => {
+          const aProblem = a.errors.length + a.missing.length > 0 ? 1 : 0;
+          const bProblem = b.errors.length + b.missing.length > 0 ? 1 : 0;
+          if (aProblem !== bProblem) return bProblem - aProblem;
+          const aPts = a.breakdown?.total ?? -999;
+          const bPts = b.breakdown?.total ?? -999;
+          if (aPts !== bPts) return bPts - aPts;
+          return a.rowNumber - b.rowNumber;
+        });
+
       setPreviewRows(rows);
       const flagged = rows.filter((row) => row.errors.length || row.missing.length).length;
       setLocalNotice(
         flagged
-          ? `${rows.length} rows previewed. ${flagged} need review; incomplete or unverified rows cannot be saved.`
-          : `${rows.length} rows verified. Review the calculated points and confirm before saving.`,
+          ? `${rows.length} rows previewed. ${flagged} need review; fix flagged rows before submitting.`
+          : `${rows.length} rows verified. Review calculated points below and click Submit CSV to update gameweek player scores.`,
       );
     } catch (error) {
       setPreviewRows([]);
@@ -571,14 +622,15 @@ export function FixtureStatsPanel({
     }
   }
 
-  async function confirmCsvImport() {
-    if (!db || !auth?.currentUser || published || !previewRows.length) return;
+  /** Save imported CSV fixture stats AND automatically calculate + update gameweek scores. */
+  async function submitCsvAndCalculateGameweek() {
+    if (!db || !auth?.currentUser || !previewRows.length) return;
     if (
       previewRows.some(
         (row) => row.errors.length || row.missing.length || !row.stats || !row.breakdown,
       )
     ) {
-      setLocalNotice('Resolve every flagged row and import the completed CSV again before saving.');
+      setLocalNotice('Resolve every flagged row and re-import the CSV before submitting.');
       return;
     }
 
@@ -604,17 +656,8 @@ export function FixtureStatsPanel({
           });
         }),
       );
-      const existingCount = previewRows.filter(
-        (row) =>
-          existingStats[`${row.playerId}\u0000${row.fixtureId}`] ||
-          existingBonuses[`${row.playerId}\u0000${row.fixtureId}`],
-      ).length;
-      const confirmation = existingCount
-        ? `This CSV will save ${previewRows.length} player-fixture rows and replace existing statistics and calculated match points for ${existingCount} rows. Other rows and gameweek score drafts will remain unchanged. Continue?`
-        : `This CSV will save ${previewRows.length} verified player-fixture rows. Gameweek score drafts will remain unchanged until you recalculate them. Continue?`;
-      if (!window.confirm(confirmation)) return;
 
-      // Each row writes player stats, separate bonus points, and an audit entry.
+      // Save each imported row's stats, bonus points, and audit log (150 rows = 450 ops per batch).
       const chunkSize = 150;
       for (let offset = 0; offset < previewRows.length; offset += chunkSize) {
         const chunk = previewRows.slice(offset, offset + chunkSize);
@@ -669,250 +712,162 @@ export function FixtureStatsPanel({
         await batch.commit();
       }
 
-      setValues((previous) => {
-        const next = { ...previous };
-        for (const row of previewRows) {
-          if (row.fixtureId === selectedFixtureId && row.stats) next[row.playerId] = row.stats;
-        }
-        return next;
-      });
+      // Immediately aggregate across ALL fixtures in the gameweek that now have saved stats
+      // (supports incremental per-match imports or single full-gameweek CSV imports).
+      const eligibleFixtures = fixtures.filter(
+        (fixture) => fixture.status?.toUpperCase() !== 'CANCELLED',
+      );
+      const fixtureStats = (
+        await Promise.all(
+          eligibleFixtures.map(async (fixture) => {
+            const [statsSnapshot, bonusesSnapshot] = await Promise.all([
+              getDocs(collection(firestore, 'footballFixtures', fixture.id, 'playerStats')),
+              getDocs(collection(firestore, 'footballFixtures', fixture.id, 'playerBonuses')),
+            ]);
+            if (statsSnapshot.empty) return null;
+            const bonuses = Object.fromEntries(
+              bonusesSnapshot.docs.map((row) => [row.id, row.data()]),
+            );
+            return {
+              id: fixture.id,
+              stats: statsSnapshot.docs
+                .map((row) => {
+                  const player = playersList.find((candidate) => candidate.id === row.id);
+                  if (!player) return undefined;
+                  return parseStats(
+                    { ...row.data(), ...bonuses[row.id] },
+                    player,
+                    fixture.id,
+                    matchdayId,
+                  );
+                })
+                .filter((row): row is PlayerMatchStats => Boolean(row)),
+            };
+          }),
+        )
+      ).filter((entry): entry is { id: string; stats: PlayerMatchStats[] } => Boolean(entry));
+
+      const activePlayers = playersList.filter((player) => player.active);
+      const calculated = calculateGameweekPlayerScores(fixtureStats, activePlayers, scoring);
+      const progress = {
+        importedMatches: fixtureStats.length,
+        totalMatches: eligibleFixtures.length,
+      };
+      await onCalculated(calculated, progress);
+      await refreshImportedCounts(firestore, fixtures);
+
       const savedCount = previewRows.length;
+      const playedCount = Object.values(calculated).filter((row) => row.played).length;
+      const remaining = Math.max(0, eligibleFixtures.length - fixtureStats.length);
       setPreviewRows([]);
       setLocalNotice(
-        `Imported ${savedCount} player-fixture rows. Existing gameweek score drafts are unchanged; calculate the gameweek again to update them.`,
+        published
+          ? `Submitted ${savedCount} CSV rows (${fixtureStats.length}/${eligibleFixtures.length} matches) and updated live leaderboard scores (${playedCount} played).${remaining > 0 ? ` ${remaining} remaining match(es) can be imported anytime later.` : ''}`
+          : remaining > 0
+            ? `Submitted ${savedCount} CSV rows (${fixtureStats.length}/${eligibleFixtures.length} matches imported, ${playedCount} played). You can publish these live match points now and upload the remaining ${remaining} match(es) later.`
+            : `Submitted ${savedCount} CSV rows across all ${eligibleFixtures.length} matches (${playedCount} played). Click Preview & publish when ready.`,
       );
     } catch (error) {
       setLocalNotice(
-        error instanceof Error ? error.message : 'Could not import the statistics CSV.',
+        error instanceof Error ? error.message : 'Could not submit the CSV statistics.',
       );
     } finally {
       setImporting(false);
     }
   }
 
-  async function saveFixtureStats() {
-    if (!db || !auth?.currentUser || !selectedFixture || published) return;
-    const firestore = db;
-    const adminUid = auth.currentUser.uid;
-    setSaving(true);
-    setLocalNotice('');
-    try {
-      const [previousStatsSnapshot, previousBonusesSnapshot] = await Promise.all([
-        getDocs(collection(firestore, 'footballFixtures', selectedFixture.id, 'playerStats')),
-        getDocs(collection(firestore, 'footballFixtures', selectedFixture.id, 'playerBonuses')),
-      ]);
-      const previousStats = Object.fromEntries(
-        previousStatsSnapshot.docs.map((row) => [row.id, row.data()]),
-      );
-      const previousBonuses = Object.fromEntries(
-        previousBonusesSnapshot.docs.map((row) => [row.id, row.data()]),
-      );
-      const batch = writeBatch(firestore);
-      const rows = fixturePlayers.map((player) => playerStats(player));
-      rows.forEach((stats) => {
-        const { bonusPoints, ...matchStats } = stats;
-        batch.set(
-          doc(firestore, 'footballFixtures', selectedFixture.id, 'playerStats', stats.playerId),
-          {
-            ...matchStats,
-            bonusPoints: deleteField(),
-            pointBreakdown: deleteField(),
-            totalPoints: deleteField(),
-            scoringVersion: deleteField(),
-            calculatedAt: deleteField(),
-            updatedAt: serverTimestamp(),
-            updatedBy: adminUid,
-          },
-          { merge: true },
-        );
-        batch.set(
-          doc(firestore, 'footballFixtures', selectedFixture.id, 'playerBonuses', stats.playerId),
-          {
-            fixtureId: selectedFixture.id,
-            matchdayId,
-            playerId: stats.playerId,
-            bonusPoints,
-            updatedAt: serverTimestamp(),
-            updatedBy: adminUid,
-          },
-          { merge: true },
-        );
-      });
-      const auditRef = doc(collection(firestore, 'matchdays', matchdayId, 'scoreAudit'));
-      batch.set(auditRef, {
-        action: 'fixture-player-stats-saved',
-        fixtureId: selectedFixture.id,
-        changes: Object.fromEntries(
-          rows.map((stats) => [
-            stats.playerId,
-            {
-              previous: {
-                ...(previousStats[stats.playerId] ?? {}),
-                bonusPoints:
-                  previousBonuses[stats.playerId]?.bonusPoints ??
-                  previousStats[stats.playerId]?.bonusPoints ??
-                  0,
-              },
-              next: stats,
-            },
-          ]),
-        ),
-        actorUid: adminUid,
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
-      setValues(Object.fromEntries(rows.map((stats) => [stats.playerId, stats])));
-      setLocalNotice(`Saved statistics for ${rows.length} players in this fixture.`);
-    } catch (error) {
-      setLocalNotice(error instanceof Error ? error.message : 'Could not save fixture statistics.');
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function calculateGameweek() {
-    if (!db || !auth?.currentUser || published || !fixtures.length) return;
-    const firestore = db;
-    const adminUid = auth.currentUser.uid;
-    setCalculating(true);
-    setLocalNotice('');
-    try {
-      const scoredFixtures = fixtures.filter(
-        (fixture) =>
-          isCompletedFixture(fixture.status) && fixture.status?.toUpperCase() !== 'CANCELLED',
-      );
-      if (!scoredFixtures.length) {
-        setLocalNotice('No completed fixtures are available to calculate yet.');
-        return;
-      }
-      const fixtureStats = await Promise.all(
-        scoredFixtures.map(async (fixture) => {
-          const [statsSnapshot, bonusSnapshot] = await Promise.all([
-            getDocs(collection(firestore, 'footballFixtures', fixture.id, 'playerStats')),
-            getDocs(collection(firestore, 'footballFixtures', fixture.id, 'playerBonuses')),
-          ]);
-          const savedIds = new Set(statsSnapshot.docs.map((row) => row.id));
-          const savedBonusIds = new Set(bonusSnapshot.docs.map((row) => row.id));
-          const bonuses = Object.fromEntries(bonusSnapshot.docs.map((row) => [row.id, row.data()]));
-          const expectedPlayers = playersList.filter((player) => {
-            const club = normalizeClub(player.club);
-            return (
-              player.active &&
-              (club === normalizeClub(fixture.homeTeamName) ||
-                club === normalizeClub(fixture.awayTeamName))
-            );
-          });
-          const missingPlayers = expectedPlayers.filter(
-            (player) => !savedIds.has(player.id) || !savedBonusIds.has(player.id),
-          );
-          if (missingPlayers.length)
-            throw new Error(
-              `${fixture.homeTeamName ?? 'Home'} vs ${fixture.awayTeamName ?? 'Away'}: save stats for all ${expectedPlayers.length} active roster players first (${missingPlayers.length} missing).`,
-            );
-          return {
-            id: fixture.id,
-            stats: statsSnapshot.docs
-              .map((row) => {
-                const player = playersList.find((candidate) => candidate.id === row.id);
-                if (!player) return undefined;
-                return parseStats(
-                  { ...row.data(), ...bonuses[row.id] },
-                  player,
-                  fixture.id,
-                  matchdayId,
-                );
-              })
-              .filter((row): row is PlayerMatchStats => Boolean(row)),
-          };
-        }),
-      );
-      const activePlayers = playersList.filter((player) => player.active);
-      const calculated = calculateGameweekPlayerScores(fixtureStats, activePlayers, scoring);
-      const breakdownWrites = fixtureStats.flatMap((fixture) =>
-        fixture.stats.map((stats) => ({
-          playerId: stats.playerId,
-          fixtureId: fixture.id,
-          breakdown: calculatePlayerMatchPoints(stats, scoring),
-        })),
-      );
-      for (let offset = 0; offset < breakdownWrites.length; offset += 450) {
-        const batch = writeBatch(firestore);
-        breakdownWrites.slice(offset, offset + 450).forEach((row) => {
-          batch.set(
-            doc(firestore, 'footballFixtures', row.fixtureId, 'playerStats', row.playerId),
-            {
-              pointBreakdown: row.breakdown,
-              totalPoints: row.breakdown.total,
-              scoringVersion: scoring.scoringVersion,
-              calculatedAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-              updatedBy: adminUid,
-            },
-            { merge: true },
-          );
-        });
-        await batch.commit();
-      }
-      await onCalculated(calculated);
-      setLocalNotice(
-        `Calculated ${activePlayers.length} player gameweek scores from ${fixtureStats.length} completed fixtures.`,
-      );
-    } catch (error) {
-      setLocalNotice(
-        error instanceof Error ? error.message : 'Could not calculate gameweek scores.',
-      );
-    } finally {
-      setCalculating(false);
-    }
-  }
-
-  const statusText = selectedFixture
-    ? `${selectedFixture.homeTeamName ?? 'Home'} ${selectedFixture.homeGoals ?? '–'} – ${selectedFixture.awayGoals ?? '–'} ${selectedFixture.awayTeamName ?? 'Away'} · ${selectedFixture.status ?? 'status unknown'}`
-    : '';
+  const nonCancelledFixtures = fixtures.filter(
+    (fixture) => fixture.status?.toUpperCase() !== 'CANCELLED',
+  );
+  const pendingFixturesCount = nonCancelledFixtures.filter(
+    (fixture) => (importedFixtureCounts[fixture.id] ?? 0) === 0,
+  ).length;
+  const importedFixturesCount = nonCancelledFixtures.length - pendingFixturesCount;
 
   return (
     <section className="admin-card fixture-stats-card">
       <div className="card-heading">
         <div>
-          <h3>Fixture player statistics</h3>
+          <h3>Gameweek CSV Export &amp; Import</h3>
           <p>
-            Enter individual match data. GOAL API currently supplies team statistics, so unavailable
-            player metrics must be reviewed and entered here. Save each completed fixture before
-            calculating the gameweek.
+            Export the full gameweek or an individual match template, ask ChatGPT to fill match stats,
+            then import the completed CSV to automatically calculate all player gameweek points.
           </p>
         </div>
       </div>
+
       {!matchdayId ? (
-        <p className="muted">Select a gameweek to enter player match statistics.</p>
+        <p className="muted">Select a gameweek above to export or import match statistics.</p>
       ) : loading && !fixtures.length ? (
-        <p className="muted">Loading fixtures…</p>
+        <p className="muted">Loading gameweek fixtures…</p>
       ) : !fixtures.length ? (
         <p className="muted">
-          No fixture records are linked to this gameweek; manual gameweek scores remain available
-          below.
+          No fixtures are linked to this gameweek yet. Sync fixtures in API data sync first.
         </p>
       ) : (
         <>
           <div className="fixture-csv-controls">
-            <p>
-              Export the IDs for this gameweek, fill every stat field, and import for a validated
-              points preview. Enter 0 when there was no event; use none, straight or second-yellow
-              for red_card_type. Leave player_id and fixture_id unchanged.
-            </p>
+            <div className="fixture-stats-controls">
+              <label>
+                Export scope
+                <select
+                  value={exportScope}
+                  onChange={(event) => setExportScope(event.target.value)}
+                  disabled={loading || importing}
+                >
+                  <option value="ALL">
+                    Full gameweek — {matchdayName ?? matchdayId} ({fixtures.length}{' '}
+                    {fixtures.length === 1 ? 'match' : 'matches'})
+                  </option>
+                  {importedFixturesCount > 0 && pendingFixturesCount > 0 && (
+                    <option value="PENDING">
+                      Remaining pending matches ({pendingFixturesCount}{' '}
+                      {pendingFixturesCount === 1 ? 'match' : 'matches'})
+                    </option>
+                  )}
+                  {fixtures.map((fixture) => {
+                    const count = importedFixtureCounts[fixture.id] ?? 0;
+                    return (
+                      <option key={fixture.id} value={fixture.id}>
+                        {fixture.homeTeamName ?? 'Home'} vs {fixture.awayTeamName ?? 'Away'}
+                        {fixture.date
+                          ? ` · ${new Date(fixture.date).toLocaleDateString('en-IN')}`
+                          : ''}
+                        {count > 0 ? ` (${count} stats imported)` : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+            </div>
             <div>
               <button
+                type="button"
                 className="button secondary small"
-                disabled={published || loading || importing || !fixtures.length}
-                onClick={downloadGameweekTemplate}
+                disabled={loading || importing || !fixtures.length}
+                onClick={downloadCsvTemplate}
               >
-                Download Gameweek CSV Template <Download size={14} />
+                <Download size={14} />{' '}
+                {exportScope === 'ALL'
+                  ? 'Export Gameweek CSV'
+                  : exportScope === 'PENDING'
+                    ? 'Export Pending Matches CSV'
+                    : 'Export Match CSV'}
               </button>
               <button
+                type="button"
                 className="button secondary small"
-                disabled={published || loading || importing}
+                onClick={() => void copyPromptForChatGpt()}
+              >
+                <Copy size={14} /> {copiedPrompt ? 'Prompt copied!' : 'Copy ChatGPT prompt'}
+              </button>
+              <button
+                type="button"
+                className="button small"
+                disabled={loading || importing}
                 onClick={() => csvInput.current?.click()}
               >
-                Import completed CSV <FileUp size={14} />
+                <FileUp size={14} /> {importing ? 'Importing…' : 'Import completed CSV'}
               </button>
               <input
                 ref={csvInput}
@@ -924,41 +879,49 @@ export function FixtureStatsPanel({
               />
             </div>
           </div>
-          <div className="fixture-stats-controls">
-            <label>
-              Fixture
-              <select
-                value={selectedFixtureId}
-                onChange={(event) => setSelectedFixtureId(event.target.value)}
-                disabled={published}
-              >
-                {fixtures.map((fixture) => (
-                  <option key={fixture.id} value={fixture.id}>
-                    {fixture.homeTeamName ?? 'Home'} vs {fixture.awayTeamName ?? 'Away'}
-                    {fixture.date ? ` · ${new Date(fixture.date).toLocaleDateString('en-IN')}` : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <span className="muted">{statusText}</span>
+
+          <div className="fixture-import-status-pills">
+            {fixtures.map((fixture) => {
+              const count = importedFixtureCounts[fixture.id] ?? 0;
+              const isSelected = exportScope === fixture.id;
+              return (
+                <button
+                  type="button"
+                  key={fixture.id}
+                  onClick={() => setExportScope(fixture.id)}
+                  title={`Click to select ${fixture.homeTeamName ?? 'Home'} vs ${fixture.awayTeamName ?? 'Away'} in Export scope`}
+                  className={`fixture-status-pill ${count > 0 ? 'imported' : ''}${isSelected ? ' selected' : ''}`}
+                >
+                  {fixture.homeTeamName ?? 'Home'} vs {fixture.awayTeamName ?? 'Away'}:{' '}
+                  <b>{count > 0 ? `${count} rows saved` : 'Pending'}</b>
+                </button>
+              );
+            })}
           </div>
-          <p className="fixture-stats-help">
-            MIN = minutes; GC = goals conceded while on pitch; SV = saves; PS = penalty saves; CLR /
-            BLK / INT / TKL / REC = defensive actions; BPS = manual bonus points (0–3). For a
-            second-yellow dismissal, enter the first caution under YC and select second yellow under
-            RC so the dismissal is counted once.
-          </p>
+
+          {published && (
+            <p className="validation-copy">
+              This gameweek is live. You can still export &amp; import remaining matches (or
+              updated CSVs) right here — submitting automatically recalculates cumulative gameweek
+              totals and updates the live leaderboard.
+            </p>
+          )}
+
+          {notice && <p className="notice">{notice}</p>}
+
           {previewRows.length > 0 && (
             <div className="fixture-csv-preview">
               <div className="fixture-csv-preview-heading">
                 <div>
-                  <strong>CSV preview · {csvFileName}</strong>
+                  <strong>CSV Preview · {csvFileName}</strong>
                   <small>
-                    {previewRows.length} rows · {previewRows.filter((row) => row.existing).length}{' '}
-                    existing rows may be replaced · blank statistics remain unresolved
+                    {previewRows.length} rows ·{' '}
+                    {previewRows.filter((row) => row.breakdown && (row.stats?.minutes ?? 0) > 0).length}{' '}
+                    played · {previewRows.filter((row) => row.existing).length} existing rows will update
                   </small>
                 </div>
                 <button
+                  type="button"
                   className="button secondary small"
                   disabled={importing}
                   onClick={() => setPreviewRows([])}
@@ -989,7 +952,7 @@ export function FixtureStatsPanel({
                       </span>
                       <span className="fixture-csv-preview-points">
                         {row.breakdown ? `${row.breakdown.total} pts` : '— pts'}
-                        {row.existing && <small>will replace existing stats</small>}
+                        {row.existing && <small>replaces existing stats</small>}
                         {row.breakdown && (
                           <small className="fixture-csv-preview-breakdown">
                             {Object.entries(row.breakdown)
@@ -1016,143 +979,31 @@ export function FixtureStatsPanel({
               </div>
               <div className="fixture-csv-preview-footer">
                 <span>
-                  Points are a per-fixture preview. Importing does not change the saved gameweek
-                  scores.
+                  {published
+                    ? 'Submitting saves match stats and updates the live published leaderboard scores immediately.'
+                    : 'Submitting saves match stats and updates gameweek scores automatically.'}
                 </span>
                 <button
+                  type="button"
                   className="button small"
                   disabled={
                     importing ||
-                    published ||
                     previewRows.some(
                       (row) =>
                         row.errors.length || row.missing.length || !row.stats || !row.breakdown,
                     )
                   }
-                  onClick={() => void confirmCsvImport()}
+                  onClick={() => void submitCsvAndCalculateGameweek()}
                 >
-                  {importing ? 'Processing CSV…' : 'Confirm and save CSV rows'} <Check size={14} />
+                  {importing
+                    ? 'Submitting & calculating…'
+                    : published
+                      ? 'Submit CSV & update live scores'
+                      : 'Submit CSV & update gameweek scores'}{' '}
+                  <Check size={14} />
                 </button>
               </div>
             </div>
-          )}
-          {fixturePlayers.length ? (
-            <div className="fixture-player-stats-table" aria-label="Player match statistics">
-              <div className="fixture-player-stats-head">
-                <span>PLAYER</span>
-                <span>POS</span>
-                {numberFields.map((field) => (
-                  <span key={field} title={field}>
-                    {fieldLabels[field]}
-                  </span>
-                ))}
-                <span>RC</span>
-              </div>
-              {fixturePlayers.map((player) => {
-                const stats = playerStats(player);
-                return (
-                  <div className="fixture-player-stats-row" key={player.id}>
-                    <strong title={`${player.club} · ${stats.positionAtMatch}`}>
-                      <span>{player.name}</span>
-                      <small>
-                        {player.club} · {stats.positionAtMatch}
-                      </small>
-                    </strong>
-                    <select
-                      aria-label={`Position at match for ${player.name}`}
-                      value={stats.positionAtMatch}
-                      disabled={published || loading}
-                      onChange={(event) => updatePosition(player, event.target.value as Position)}
-                    >
-                      {csvPositions.map((position) => (
-                        <option key={position} value={position}>
-                          {position}
-                        </option>
-                      ))}
-                    </select>
-                    {numberFields.map((field) =>
-                      field === 'bonusPoints' ? (
-                        <select
-                          key={field}
-                          value={stats.bonusPoints}
-                          aria-label={`${fieldLabels[field]} for ${player.name}`}
-                          disabled={published || loading}
-                          onChange={(event) =>
-                            updateNumber(player, field, Number(event.target.value))
-                          }
-                        >
-                          {bonusPointOptions.map((points) => {
-                            const ranks = Object.entries(scoring.bonusPointsByRank)
-                              .filter(([, value]) => value === points)
-                              .map(([rank]) => rank);
-                            return (
-                              <option key={points} value={points}>
-                                {points === 0
-                                  ? '0'
-                                  : `+${points}${ranks.length ? ` · ${ranks.join('/')}` : ''}`}
-                              </option>
-                            );
-                          })}
-                        </select>
-                      ) : (
-                        <input
-                          key={field}
-                          type="number"
-                          min="0"
-                          max={field === 'minutes' ? 130 : 99}
-                          step="1"
-                          value={stats[field]}
-                          aria-label={`${fieldLabels[field]} for ${player.name}`}
-                          disabled={published || loading}
-                          onChange={(event) =>
-                            updateNumber(player, field, Number(event.target.value))
-                          }
-                        />
-                      ),
-                    )}
-                    <select
-                      aria-label={`Red card type for ${player.name}`}
-                      value={stats.redCardType}
-                      disabled={published || loading}
-                      onChange={(event) => updateRedCard(player, event.target.value as RedCardType)}
-                    >
-                      <option value="none">—</option>
-                      <option value="straight">Straight</option>
-                      <option value="second-yellow">2nd yellow</option>
-                    </select>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="muted">Could not match active players to this fixture’s club names.</p>
-          )}
-          {notice && <div className="form-message">{notice}</div>}
-          <div className="fixture-stats-actions">
-            <span>{fixturePlayers.length} players · saves and calculations are draft-only</span>
-            <div>
-              <button
-                className="button secondary small"
-                disabled={saving || published || !fixturePlayers.length}
-                onClick={() => void saveFixtureStats()}
-              >
-                {saving ? 'Saving…' : 'Save fixture stats'} <Save size={14} />
-              </button>
-              <button
-                className="button small"
-                disabled={calculating || published || !fixtures.length}
-                onClick={() => void calculateGameweek()}
-              >
-                {calculating ? 'Calculating…' : 'Calculate gameweek scores'}{' '}
-                <Calculator size={14} />
-              </button>
-            </div>
-          </div>
-          {published && (
-            <p className="fixture-published-lock">
-              <Check size={14} /> Published gameweek scoring is locked. Unpublish with confirmation
-              before correcting it.
-            </p>
           )}
         </>
       )}

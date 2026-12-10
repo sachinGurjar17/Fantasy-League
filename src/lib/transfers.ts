@@ -115,6 +115,64 @@ export function calculateNextGameweekFreeTransfers(remainingFreeTransfers: numbe
 }
 
 /**
+ * Resolves a manager's effective free transfer opening balance and confirmed transfer
+ * count for `targetMatchdayId` (`targetMatchdayNumber`), automatically rolling over
+ * +1 FT per elapsed gameweek (capped at 5) once the previous gameweek has closed.
+ */
+export function resolveEffectiveTransferBalance(params: {
+  transferState: ManagerTransferState | null;
+  gwSummary: GameweekTransferSummary | null;
+  targetMatchdayId: string;
+  targetMatchdayNumber: number;
+}): {
+  openingFreeTransfers: number;
+  confirmedTransfersInGw: number;
+  needsRollover: boolean;
+  ready: boolean;
+} {
+  const { transferState, gwSummary, targetMatchdayId, targetMatchdayNumber } = params;
+  if (!transferState || !targetMatchdayId) {
+    return {
+      openingFreeTransfers: FREE_TRANSFERS_PER_GAMEWEEK,
+      confirmedTransfersInGw: 0,
+      needsRollover: false,
+      ready: false,
+    };
+  }
+  if (transferState.currentMatchdayId === targetMatchdayId) {
+    return {
+      openingFreeTransfers: gwSummary
+        ? gwSummary.openingFreeTransfers
+        : transferState.openingFreeTransfers,
+      confirmedTransfersInGw: gwSummary
+        ? gwSummary.transfersMade
+        : transferState.transfersMadeInCurrentGw,
+      needsRollover: false,
+      ready: true,
+    };
+  }
+  const steps = targetMatchdayNumber - transferState.currentMatchdayNumber;
+  if (steps >= 1) {
+    const rolledOver = Math.min(
+      MAX_FREE_TRANSFERS,
+      clampFreeTransfers(transferState.remainingFreeTransfers) + steps,
+    );
+    return {
+      openingFreeTransfers: rolledOver,
+      confirmedTransfersInGw: gwSummary ? gwSummary.transfersMade : 0,
+      needsRollover: true,
+      ready: true,
+    };
+  }
+  return {
+    openingFreeTransfers: transferState.openingFreeTransfers,
+    confirmedTransfersInGw: 0,
+    needsRollover: false,
+    ready: false,
+  };
+}
+
+/**
  * Formats the warning message shown before confirming transfers when a points hit applies.
  * Returns null when the manager has enough free transfers to cover the batch.
  */

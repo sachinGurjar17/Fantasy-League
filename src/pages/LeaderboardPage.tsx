@@ -1,147 +1,83 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight } from 'lucide-react';
-import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
-import { db } from '../firebase';
-import { type Squad } from '../types';
-import { calculateSeasonRows, type BaseScore } from '../lib/fantasyScoring';
-import { normalizeSeasonRules, snapshotRules } from '../lib/seasonConfig';
+import { ArrowRight, Award, Crown, Trophy } from 'lucide-react';
+import { auth, db } from '../firebase';
+import type { Session } from '../app/model';
+import {
+  computeGameweekWinners,
+  computeOverallWinners,
+  getGameweekLeaderboardRows,
+  type SeasonRow,
+} from '../lib/fantasyScoring';
+import {
+  fetchLeagueScoringSnapshot,
+  type PlayerAggregateStats,
+  type PublishedMatchdayData,
+} from '../lib/publishedScoringQueries';
+import { usePlayerPool } from '../hooks/usePlayerPool';
 import { PageTitle } from '../components/PageTitle';
 import { LeaderboardTable } from '../components/LeaderboardTable';
+import { PlayerGameweekPointsTable } from '../components/PlayerGameweekPointsTable';
 
-export function Leaderboard() {
-  const [rows, setRows] = useState<
-    Array<{
-      uid: string;
-      username: string;
-      points: number;
-      squadSize: number;
-      transferDeduction?: number;
-    }>
-  >([]);
+type LeaderboardView = 'overall' | 'gameweeks' | 'players';
+
+export function Leaderboard({ session }: { session?: Session }) {
+  const isSignedIn = Boolean(session?.user || auth?.currentUser);
+  const { players } = usePlayerPool();
+  const [seasonRows, setSeasonRows] = useState<SeasonRow[]>([]);
+  const [matchdays, setMatchdays] = useState<PublishedMatchdayData[]>([]);
+  const [playerStatsById, setPlayerStatsById] = useState<Record<string, PlayerAggregateStats>>({});
+  const [selectedMatchdayId, setSelectedMatchdayId] = useState('');
+  const [view, setView] = useState<LeaderboardView>('overall');
   const [loading, setLoading] = useState(Boolean(db));
   const [error, setError] = useState('');
+
   useEffect(() => {
     if (!db) return;
     const firestore = db;
     let live = true;
     setLoading(true);
-    const load = async () => {
-      try {
-        const [squadSnap, matchdaySnap, configSnap] = await Promise.all([
-          getDocs(query(collection(firestore, 'squads'), where('published', '==', true))),
-          getDocs(query(collection(firestore, 'matchdays'), where('status', '==', 'published'))),
-          getDoc(doc(firestore, 'config', 'season')),
-        ]);
-        const seasonRules = normalizeSeasonRules(configSnap.data() ?? {});
-        const rulesByMatchday = Object.fromEntries(
-          matchdaySnap.docs.map((matchday) => [
-            matchday.id,
-            snapshotRules(matchday.data().rulesSnapshot, seasonRules),
-          ]),
+    fetchLeagueScoringSnapshot(firestore)
+      .then((snapshot) => {
+        if (!live) return;
+        setSeasonRows(snapshot.seasonRows);
+        setMatchdays(snapshot.matchdays);
+        setPlayerStatsById(snapshot.playerStatsById);
+        setSelectedMatchdayId((prev) =>
+          snapshot.matchdays.some((m) => m.id === prev) ? prev : (snapshot.matchdays[0]?.id ?? ''),
         );
-        const matchdayNumbers = Object.fromEntries(
-          matchdaySnap.docs.map((matchday) => [
-            matchday.id,
-            Number(matchday.data().number ?? 0),
-          ]),
-        );
-        const matchdayData = await Promise.all(
-          matchdaySnap.docs.map(async (md) => {
-            const [scores, snapshots, transfers] = await Promise.all([
-              getDocs(collection(firestore, 'matchdays', md.id, 'scores')),
-              getDocs(collection(firestore, 'matchdays', md.id, 'squads')),
-              getDocs(collection(firestore, 'matchdays', md.id, 'transfers')),
-            ]);
-            const byPlayer: Record<string, BaseScore> = {};
-            scores.docs.forEach((d) => {
-              const v = d.data();
-              if (typeof v.points === 'number' && typeof v.played === 'boolean')
-                byPlayer[d.id] = {
-                  points: v.points,
-                  played: v.played,
-                  ...(v.positionAtGameweek ? { position: v.positionAtGameweek } : {}),
-                };
-            });
-            const squadByUid: Record<string, Squad> = {};
-            snapshots.docs.forEach((d) => {
-              const v = d.data();
-              if (v.published === true && Array.isArray(v.playerIds)) {
-                squadByUid[d.id] = v as Squad;
-              }
-            });
-            const deductionByUid: Record<string, number> = {};
-            transfers.docs.forEach((d) => {
-              const v = d.data();
-              if (typeof v.pointsDeduction === 'number' && v.pointsDeduction > 0) {
-                deductionByUid[d.id] = v.pointsDeduction;
-              }
-            });
-            return { id: md.id, byPlayer, squadByUid, deductionByUid };
-          }),
-        );
-        const scoreMap = Object.fromEntries(matchdayData.map((m) => [m.id, m.byPlayer]));
-        if (!matchdayData.some((m) => Object.keys(m.byPlayer).length > 0)) {
-          if (live) setRows([]);
-          return;
-        }
-        const squadsByMatchday = Object.fromEntries(
-          matchdayData.map((m) => [m.id, m.squadByUid]),
-        );
-        const deductionsByMatchday = Object.fromEntries(
-          matchdayData.map((m) => [m.id, m.deductionByUid]),
-        );
-        const initialMatchdayNumberByUid: Record<string, number> = {};
-        const squads = squadSnap.docs
-          .map((d) => {
-            const data = d.data();
-            if (typeof data.initialMatchdayNumber === 'number') {
-              initialMatchdayNumberByUid[d.id] = data.initialMatchdayNumber;
-            }
-            return {
-              uid: d.id,
-              squad: data as Squad,
-              username: String(data.username ?? '').trim(),
-            };
-          })
-          .filter((squad) => squad.username);
-        const result = calculateSeasonRows(
-          squads,
-          scoreMap,
-          seasonRules,
-          rulesByMatchday,
-          {
-            squadsByMatchday,
-            deductionsByMatchday,
-            matchdayNumbers,
-            initialMatchdayNumberByUid,
-          },
-        ).map((r) => ({
-          uid: r.uid,
-          username: r.username,
-          points: r.points,
-          squadSize: r.squadSize,
-          transferDeduction: r.transferDeduction,
-        }));
-        if (live) setRows(result);
-      } catch (e) {
+      })
+      .catch((e) => {
         console.error('Could not calculate public leaderboard', e);
         if (live) setError('Could not load published leaderboard data.');
-      } finally {
+      })
+      .finally(() => {
         if (live) setLoading(false);
-      }
-    };
-    void load();
+      });
     return () => {
       live = false;
     };
   }, []);
+
+  const overallWinners = useMemo(() => computeOverallWinners(seasonRows), [seasonRows]);
+  const gameweekWinners = useMemo(
+    () => computeGameweekWinners(seasonRows, matchdays),
+    [seasonRows, matchdays],
+  );
+  const latestGwSummary = gameweekWinners[0];
+  const selectedMatchday =
+    matchdays.find((m) => m.id === selectedMatchdayId) ?? matchdays[0] ?? null;
+  const selectedGwRows = useMemo(
+    () => (selectedMatchday ? getGameweekLeaderboardRows(seasonRows, selectedMatchday.id) : []),
+    [seasonRows, selectedMatchday],
+  );
+
   return (
     <div className="container page">
       <PageTitle
         eyebrow="THE SEASON TABLE"
-        title="Every point has a place."
-        desc="Season totals are calculated in your browser from published player scores and public squads. They are not server-authoritative."
+        title="Overall & Gameweek Winners."
+        desc="Track overall season standings, every individual gameweek winner, and how players earned points across the season."
       />
       <div className="league-photo-strip leaderboard-photo">
         <img
@@ -150,50 +86,248 @@ export function Leaderboard() {
         />
         <div>
           <span>ONE LEAGUE · EVERY FAN</span>
-          <strong>Chase the top of the table.</strong>
+          <strong>Chase the overall crown and weekly honours.</strong>
         </div>
       </div>
+
+      {!loading && seasonRows.length > 0 && (
+        <section className="winner-spotlight-grid" aria-label="League winners">
+          <article className="winner-spotlight-card overall">
+            <div className="winner-card-eyebrow">
+              <Crown size={14} /> OVERALL SEASON LEADER
+            </div>
+            <h3>
+              {overallWinners.winners.length
+                ? overallWinners.winners.map((w) => w.username).join(' & ')
+                : '—'}
+            </h3>
+            <p className="winner-card-score">
+              <strong>{overallWinners.topScore ?? 0}</strong> pts
+              {overallWinners.winners.length === 1 &&
+                overallWinners.winners[0].transferDeduction > 0 && (
+                  <small>
+                    {' '}
+                    ({overallWinners.winners[0].grossPoints} gross −{' '}
+                    {overallWinners.winners[0].transferDeduction} transfer hits)
+                  </small>
+                )}
+            </p>
+            <span className="winner-card-meta">
+              Leading {seasonRows.length} manager{seasonRows.length === 1 ? '' : 's'} across{' '}
+              {matchdays.length} published gameweek{matchdays.length === 1 ? '' : 's'}
+            </span>
+          </article>
+
+          <article className="winner-spotlight-card weekly">
+            <div className="winner-card-eyebrow">
+              <Trophy size={14} /> LATEST GAMEWEEK WINNER · {latestGwSummary?.name ?? 'GW'}
+            </div>
+            <h3>
+              {latestGwSummary?.winners.length
+                ? latestGwSummary.winners.map((w) => w.username).join(' & ')
+                : '—'}
+            </h3>
+            <p className="winner-card-score">
+              <strong>{latestGwSummary?.topScore ?? 0}</strong> pts
+              {latestGwSummary?.winners.length === 1 &&
+                latestGwSummary.winners[0].transferDeduction > 0 && (
+                  <small>
+                    {' '}
+                    ({latestGwSummary.winners[0].grossPoints} gross −{' '}
+                    {latestGwSummary.winners[0].transferDeduction} hit)
+                  </small>
+                )}
+            </p>
+            <button
+              type="button"
+              className="text-link"
+              onClick={() => setView('gameweeks')}
+            >
+              View all gameweek winners <ArrowRight size={14} />
+            </button>
+          </article>
+        </section>
+      )}
+
       <div className="leaderboard-layout">
         <div className="leaderboard-main">
-          <div className="leader-controls">
-            <span className="pill">PUBLISHED SCORES</span>
-            <span className="muted">
-              {loading ? 'Calculating from published data…' : 'Calculated from published data'}
-            </span>
+          <div className="leader-tabs" role="tablist" aria-label="Leaderboard sections">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === 'overall'}
+              className={'leader-tab ' + (view === 'overall' ? 'active' : '')}
+              onClick={() => setView('overall')}
+            >
+              Overall standings
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === 'gameweeks'}
+              className={'leader-tab ' + (view === 'gameweeks' ? 'active' : '')}
+              onClick={() => setView('gameweeks')}
+            >
+              Gameweek winners ({gameweekWinners.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === 'players'}
+              className={'leader-tab ' + (view === 'players' ? 'active' : '')}
+              onClick={() => setView('players')}
+            >
+              Player GW points
+            </button>
           </div>
+
           {error ? (
             <div className="empty-data-state" role="status">
               {error}
             </div>
-          ) : rows.length ? (
-            <LeaderboardTable rows={rows} />
-          ) : !loading ? (
+          ) : loading ? (
+            <div className="empty-data-state" role="status">
+              Calculating standings from published gameweek scores…
+            </div>
+          ) : !matchdays.length ? (
             <div className="empty-data-state" role="status">
               No published scores and squads are available yet.
             </div>
-          ) : null}
+          ) : (
+            <>
+              {view === 'overall' && (
+                <>
+                  <div className="leader-controls">
+                    <span className="pill">OVERALL SEASON STANDINGS</span>
+                    <span className="muted">
+                      Net total = sum of all gameweeks (with captain 2× &amp; −4 transfer hits)
+                    </span>
+                  </div>
+                  {seasonRows.length ? (
+                    <LeaderboardTable rows={seasonRows} />
+                  ) : (
+                    <div className="empty-data-state" role="status">
+                      No managers with published squads yet.
+                    </div>
+                  )}
+                </>
+              )}
+
+              {view === 'gameweeks' && (
+                <div className="gw-winners-panel">
+                  <div className="gw-winners-grid">
+                    {gameweekWinners.map((gw) => {
+                      const active = gw.matchdayId === selectedMatchday?.id;
+                      return (
+                        <button
+                          type="button"
+                          key={gw.matchdayId}
+                          className={'gw-winner-tile ' + (active ? 'active' : '')}
+                          onClick={() => setSelectedMatchdayId(gw.matchdayId)}
+                        >
+                          <div className="gw-winner-tile-head">
+                            <span>{gw.name}</span>
+                            <Award size={14} />
+                          </div>
+                          <strong>
+                            {gw.winners.length
+                              ? gw.winners.map((w) => w.username).join(' & ')
+                              : 'No scores'}
+                          </strong>
+                          <small>
+                            {gw.topScore !== null ? `${gw.topScore} pts` : '—'}
+                            {gw.winners.length > 1 ? ' (Tie)' : ''}
+                          </small>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {selectedMatchday && (
+                    <>
+                      <div className="leader-controls">
+                        <span className="pill">{selectedMatchday.name.toUpperCase()} TABLE</span>
+                        <label className="gw-select-inline">
+                          <span>Gameweek:</span>
+                          <select
+                            value={selectedMatchday.id}
+                            onChange={(e) => setSelectedMatchdayId(e.target.value)}
+                          >
+                            {matchdays.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.name} ({m.published})
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                      {selectedGwRows.length ? (
+                        <LeaderboardTable rows={selectedGwRows} />
+                      ) : (
+                        <div className="empty-data-state" role="status">
+                          No managers participated in {selectedMatchday.name}.
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {view === 'players' && selectedMatchday && (
+                <>
+                  <div className="leader-controls">
+                    <span className="pill">PLAYER GAMEWEEK POINTS</span>
+                    <label className="gw-select-inline">
+                      <span>Gameweek:</span>
+                      <select
+                        value={selectedMatchday.id}
+                        onChange={(e) => setSelectedMatchdayId(e.target.value)}
+                      >
+                        {matchdays.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.published})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <PlayerGameweekPointsTable
+                    players={players}
+                    matchdayScores={selectedMatchday.scoresByPlayer}
+                    playerTotalsById={playerStatsById}
+                    matchdayLabel={selectedMatchday.name}
+                  />
+                </>
+              )}
+            </>
+          )}
           <p className="table-note">
-            Rankings update when published scores or public squads change. Totals are display-only
-            and are not written to Firestore.
+            Rankings update immediately when published scores or confirmed squads change. Transfer
+            deductions (−4 per extra transfer) are applied once per gameweek.
           </p>
         </div>
+
         <aside className="leader-aside">
           <div className="side-panel spotlight">
             <div className="eyebrow">YOUR SEASON</div>
-            <h3>Your name belongs up here.</h3>
-            <p>Pick your squad and start building your place on the table.</p>
-            <Link className="button full" to="/register">
-              Join the league <ArrowRight size={15} />
+            <h3>{isSignedIn ? 'Ready for the next gameweek?' : 'Your name belongs up here.'}</h3>
+            <p>
+              {isSignedIn
+                ? 'Manage your line-up, captain and transfers to climb the table.'
+                : 'Pick your squad and start building your place on the table.'}
+            </p>
+            <Link className="button full" to={isSignedIn ? '/squad' : '/register'}>
+              {isSignedIn ? 'Manage your squad' : 'Join the league'} <ArrowRight size={15} />
             </Link>
           </div>
           <div className="side-panel">
             <div className="eyebrow">HOW SCORING WORKS</div>
             <h3>Simple by design.</h3>
             <p>
-              Matchday points come from published player scores. Captains score 2×, and the
+              Matchday points come from published player match stats. Captains score 2×, and the
               vice-captain scores 2× only if the captain plays zero minutes. Eligible bench players
               automatically replace starters who do not play, and extra transfer deductions (−4 pts)
-              are applied per gameweek.
+              are subtracted from each gameweek&apos;s total.
             </p>
             <Link className="text-link" to="/rules">
               Full scoring rules <ArrowRight size={15} />

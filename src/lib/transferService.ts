@@ -6,6 +6,7 @@ import {
   query,
   runTransaction,
   serverTimestamp,
+  Timestamp,
   where,
   writeBatch,
   type Firestore,
@@ -27,6 +28,7 @@ import {
   computeInitialManagerStates,
   FREE_TRANSFERS_PER_GAMEWEEK,
   MAX_FREE_TRANSFERS,
+  resolveEffectiveTransferBalance,
   validateTransferBatch,
   type InitialManagerInput,
   type TransferSummary,
@@ -91,6 +93,7 @@ export async function saveSquadOrLineup(params: {
     throw new Error('There is no open gameweek available for squad changes.');
   }
 
+  const seasonRef = doc(db, 'config', 'season');
   const matchdayRef = doc(db, 'matchdays', matchdayId);
   const squadRef = doc(db, 'squads', uid);
   const snapshotRef = doc(db, 'matchdays', matchdayId, 'squads', uid);
@@ -99,13 +102,38 @@ export async function saveSquadOrLineup(params: {
   const grantRef = doc(db, 'freeTransferGrants', `${matchdayId}_${uid}`);
 
   return runTransaction(db, async (tx) => {
-    const [matchdaySnap, squadSnap, stateSnap, summarySnap, grantSnap] = await Promise.all([
+    const [seasonSnap, matchdaySnap, squadSnap, stateSnap, summarySnap, grantSnap] = await Promise.all([
+      tx.get(seasonRef),
       tx.get(matchdayRef),
       tx.get(squadRef),
       tx.get(stateRef),
       tx.get(summaryRef),
       tx.get(grantRef),
     ]);
+
+    const seasonConfig = seasonSnap.exists() ? seasonSnap.data() : {};
+    const configuredId =
+      typeof seasonConfig.currentMatchdayId === 'string' ? seasonConfig.currentMatchdayId : '';
+    const stateData = stateSnap.exists() ? (stateSnap.data() as ManagerTransferState) : null;
+
+    const [configuredSnap, prevStateMatchdaySnap] = await Promise.all([
+      configuredId && configuredId !== matchdayId
+        ? tx.get(doc(db, 'matchdays', configuredId))
+        : Promise.resolve(null),
+      stateData && stateData.currentMatchdayId && stateData.currentMatchdayId !== matchdayId
+        ? tx.get(doc(db, 'matchdays', stateData.currentMatchdayId))
+        : Promise.resolve(null),
+    ]);
+
+    if (seasonConfig.transfersInitialized === true && configuredSnap?.exists()) {
+      const cfgData = configuredSnap.data();
+      const cfgDeadline = parseDeadline(cfgData.deadline);
+      if (cfgData.status === 'draft' && cfgDeadline && cfgDeadline.getTime() > Date.now()) {
+        throw new Error(
+          `${String(cfgData.name ?? configuredId)} is still open until ${cfgDeadline.toLocaleString()}.`,
+        );
+      }
+    }
 
     if (!matchdaySnap.exists()) {
       throw new Error(`Gameweek ${matchdayId} is missing. Refresh the fixtures and try again.`);
@@ -139,11 +167,19 @@ export async function saveSquadOrLineup(params: {
       username,
       published: true,
       matchdayId,
-      initialMatchdayId: existingData?.initialMatchdayId ?? matchdayId,
-      initialMatchdayNumber:
-        typeof existingData?.initialMatchdayNumber === 'number'
-          ? existingData.initialMatchdayNumber
-          : matchdayNumber,
+      ...(exists
+        ? {
+            ...(existingData?.initialMatchdayId
+              ? { initialMatchdayId: existingData.initialMatchdayId }
+              : {}),
+            ...(typeof existingData?.initialMatchdayNumber === 'number'
+              ? { initialMatchdayNumber: existingData.initialMatchdayNumber }
+              : {}),
+          }
+        : {
+            initialMatchdayId: matchdayId,
+            initialMatchdayNumber: matchdayNumber,
+          }),
       transferVersion: exists ? Number(existingData?.transferVersion ?? 0) : 0,
       updatedAt: serverTimestamp(),
     };
@@ -213,6 +249,68 @@ export async function saveSquadOrLineup(params: {
           grantedAt: serverTimestamp(),
         });
       }
+    } else if (stateData && stateData.currentMatchdayId !== matchdayId) {
+      const prevData = prevStateMatchdaySnap?.data();
+      const prevDeadline = parseDeadline(prevData?.deadline);
+      const prevClosed =
+        prevData?.status === 'published' ||
+        (prevDeadline !== null && prevDeadline.getTime() <= Date.now());
+      if (prevClosed && matchdayNumber > stateData.currentMatchdayNumber) {
+        const effective = resolveEffectiveTransferBalance({
+          transferState: stateData,
+          gwSummary: summarySnap.exists() ? (summarySnap.data() as GameweekTransferSummary) : null,
+          targetMatchdayId: matchdayId,
+          targetMatchdayNumber: matchdayNumber,
+        });
+        tx.set(
+          stateRef,
+          {
+            currentMatchdayId: matchdayId,
+            currentMatchdayNumber: matchdayNumber,
+            openingFreeTransfers: effective.openingFreeTransfers,
+            remainingFreeTransfers: effective.openingFreeTransfers,
+            transfersMadeInCurrentGw: 0,
+            pointsDeductionInCurrentGw: 0,
+            lastGrantedMatchdayId: matchdayId,
+            lastGrantedMatchdayNumber: matchdayNumber,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
+        if (!summarySnap.exists()) {
+          tx.set(summaryRef, {
+            uid,
+            username,
+            matchdayId,
+            matchdayNumber,
+            openingFreeTransfers: effective.openingFreeTransfers,
+            transfersMade: 0,
+            freeTransfersUsed: 0,
+            extraTransfers: 0,
+            pointsDeduction: 0,
+            remainingFreeTransfers: effective.openingFreeTransfers,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        if (!grantSnap.exists()) {
+          tx.set(grantRef, {
+            id: `${matchdayId}_${uid}`,
+            uid,
+            username,
+            matchdayId,
+            matchdayNumber,
+            previousRemainingFreeTransfers: stateData.remainingFreeTransfers,
+            grantedAmount: Math.max(
+              0,
+              effective.openingFreeTransfers - stateData.remainingFreeTransfers,
+            ),
+            newAvailableFreeTransfers: effective.openingFreeTransfers,
+            grantedBy: uid,
+            grantType: 'gameweek_rollover',
+            grantedAt: serverTimestamp(),
+          });
+        }
+      }
     }
 
     return { isInitialCreation: !exists };
@@ -256,19 +354,49 @@ export async function confirmTransferBatch(params: {
   }
 
   const playersById = new Map(players.map((p) => [p.id, p]));
+  const seasonRef = doc(db, 'config', 'season');
   const matchdayRef = doc(db, 'matchdays', matchdayId);
   const squadRef = doc(db, 'squads', uid);
   const snapshotRef = doc(db, 'matchdays', matchdayId, 'squads', uid);
   const stateRef = doc(db, 'managerTransferStates', uid);
   const summaryRef = doc(db, 'matchdays', matchdayId, 'transfers', uid);
 
+  const grantRef = doc(db, 'freeTransferGrants', `${matchdayId}_${uid}`);
+
   return runTransaction(db, async (tx) => {
-    const [matchdaySnap, squadSnap, stateSnap, summarySnap] = await Promise.all([
-      tx.get(matchdayRef),
-      tx.get(squadRef),
-      tx.get(stateRef),
-      tx.get(summaryRef),
+    const [seasonSnap, matchdaySnap, squadSnap, stateSnap, summarySnap, grantSnap] =
+      await Promise.all([
+        tx.get(seasonRef),
+        tx.get(matchdayRef),
+        tx.get(squadRef),
+        tx.get(stateRef),
+        tx.get(summaryRef),
+        tx.get(grantRef),
+      ]);
+
+    const seasonConfig = seasonSnap.exists() ? seasonSnap.data() : {};
+    const configuredId =
+      typeof seasonConfig.currentMatchdayId === 'string' ? seasonConfig.currentMatchdayId : '';
+    const state = stateSnap.exists() ? (stateSnap.data() as ManagerTransferState) : null;
+
+    const [configuredSnap, prevStateMatchdaySnap] = await Promise.all([
+      configuredId && configuredId !== matchdayId
+        ? tx.get(doc(db, 'matchdays', configuredId))
+        : Promise.resolve(null),
+      state && state.currentMatchdayId && state.currentMatchdayId !== matchdayId
+        ? tx.get(doc(db, 'matchdays', state.currentMatchdayId))
+        : Promise.resolve(null),
     ]);
+
+    if (seasonConfig.transfersInitialized === true && configuredSnap?.exists()) {
+      const cfgData = configuredSnap.data();
+      const cfgDeadline = parseDeadline(cfgData.deadline);
+      if (cfgData.status === 'draft' && cfgDeadline && cfgDeadline.getTime() > Date.now()) {
+        throw new Error(
+          `Transfers are open for ${String(cfgData.name ?? configuredId)} until its deadline passes.`,
+        );
+      }
+    }
 
     if (!matchdaySnap.exists()) {
       throw new Error(`Gameweek ${matchdayId} was not found.`);
@@ -283,16 +411,25 @@ export async function confirmTransferBatch(params: {
     }
     const existingSquad = squadSnap.data() as Squad;
 
-    if (!stateSnap.exists()) {
+    if (!state) {
       throw new Error(
         'Your transfer balance has not been initialized yet by the league administrator.',
       );
     }
-    const state = stateSnap.data() as ManagerTransferState;
+
+    let isRollover = false;
     if (state.currentMatchdayId !== matchdayId) {
-      throw new Error(
-        `Free transfers for ${matchdayName} have not been opened yet. Please wait for the administrator to open this gameweek.`,
-      );
+      const prevData = prevStateMatchdaySnap?.data();
+      const prevDeadline = parseDeadline(prevData?.deadline);
+      const prevClosed =
+        prevData?.status === 'published' ||
+        (prevDeadline !== null && prevDeadline.getTime() <= Date.now());
+      if (!prevClosed || matchdayNumber <= state.currentMatchdayNumber) {
+        throw new Error(
+          `Free transfers for ${matchdayName} cannot be rolled over until ${String(prevData?.name ?? state.currentMatchdayId)} closes.`,
+        );
+      }
+      isRollover = true;
     }
 
     const existingSummary = summarySnap.exists()
@@ -318,12 +455,14 @@ export async function confirmTransferBatch(params: {
       throw new Error(validation.errors[0] ?? 'Transfer validation failed.');
     }
 
-    const confirmedBeforeBatch = existingSummary
-      ? existingSummary.transfersMade
-      : Number(state.transfersMadeInCurrentGw ?? 0);
-    const openingFreeTransfers = existingSummary
-      ? existingSummary.openingFreeTransfers
-      : Number(state.openingFreeTransfers ?? FREE_TRANSFERS_PER_GAMEWEEK);
+    const effective = resolveEffectiveTransferBalance({
+      transferState: state,
+      gwSummary: existingSummary,
+      targetMatchdayId: matchdayId,
+      targetMatchdayNumber: matchdayNumber,
+    });
+    const confirmedBeforeBatch = effective.confirmedTransfersInGw;
+    const openingFreeTransfers = effective.openingFreeTransfers;
 
     const summary = calculateTransferSummary({
       openingFreeTransfers,
@@ -385,6 +524,15 @@ export async function confirmTransferBatch(params: {
     tx.set(
       stateRef,
       {
+        ...(isRollover
+          ? {
+              currentMatchdayId: matchdayId,
+              currentMatchdayNumber: matchdayNumber,
+              openingFreeTransfers: summary.openingFreeTransfers,
+              lastGrantedMatchdayId: matchdayId,
+              lastGrantedMatchdayNumber: matchdayNumber,
+            }
+          : {}),
         remainingFreeTransfers: summary.remainingFreeTransfers,
         transfersMadeInCurrentGw: summary.totalTransfersInGameweek,
         pointsDeductionInCurrentGw: summary.pointsDeduction,
@@ -392,6 +540,24 @@ export async function confirmTransferBatch(params: {
       },
       { merge: true },
     );
+    if (isRollover && !grantSnap.exists()) {
+      tx.set(grantRef, {
+        id: `${matchdayId}_${uid}`,
+        uid,
+        username: nextSquadPayload.username,
+        matchdayId,
+        matchdayNumber,
+        previousRemainingFreeTransfers: state.remainingFreeTransfers,
+        grantedAmount: Math.max(
+          0,
+          openingFreeTransfers - state.remainingFreeTransfers,
+        ),
+        newAvailableFreeTransfers: openingFreeTransfers,
+        grantedBy: uid,
+        grantType: 'gameweek_rollover',
+        grantedAt: serverTimestamp(),
+      });
+    }
     tx.set(summaryRef, {
       uid,
       username: nextSquadPayload.username,
@@ -964,4 +1130,148 @@ export async function adminReverseTransferRecord(params: {
       createdAt: serverTimestamp(),
     });
   });
+}
+
+
+/**
+ * Admin-only: Updates a draft gameweek's transfer/lineup deadline (for example,
+ * setting it to 90 minutes before first kickoff or locking the gameweek now).
+ */
+export async function updateMatchdayDeadlineAdmin(params: {
+  db: Firestore;
+  actorUid: string;
+  matchdayId: string;
+  deadline: Date;
+  reason?: string;
+}): Promise<void> {
+  const { db, actorUid, matchdayId, deadline, reason } = params;
+  if (!matchdayId || Number.isNaN(deadline.getTime())) {
+    throw new Error('Provide a valid gameweek and deadline date/time.');
+  }
+
+  const matchdayRef = doc(db, 'matchdays', matchdayId);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(matchdayRef);
+    if (!snap.exists()) {
+      throw new Error(`Gameweek ${matchdayId} was not found.`);
+    }
+    const prevDeadline = parseDeadline(snap.data().deadline);
+    tx.update(matchdayRef, {
+      deadline: Timestamp.fromDate(deadline),
+      deadlineSource: 'manual',
+      updatedAt: serverTimestamp(),
+    });
+    tx.set(doc(collection(db, 'transferAudit')), {
+      action: 'admin-matchday-deadline-updated',
+      actorUid,
+      matchdayId,
+      reason: reason?.trim() || `Updated ${String(snap.data().name ?? matchdayId)} deadline.`,
+      before: { deadline: prevDeadline ? prevDeadline.toISOString() : null },
+      after: { deadline: deadline.toISOString() },
+      createdAt: serverTimestamp(),
+    });
+  });
+}
+
+/**
+ * Admin-only: Backfills missing `matchdays/{matchdayId}/squads/{uid}` snapshots for
+ * a published (or ready-to-publish) gameweek, and optionally lowers `initialMatchdayNumber`
+ * for squads that were saved after the gameweek's deadline closed so they count on leaderboards.
+ */
+export async function syncGameweekSquadSnapshotsAdmin(params: {
+  db: Firestore;
+  actorUid: string;
+  matchdayId: string;
+  matchdayNumber: number;
+  includeExcludedManagers: boolean;
+}): Promise<{ backfilledSnapshots: number; includedManagers: number }> {
+  const { db, actorUid, matchdayId, matchdayNumber, includeExcludedManagers } = params;
+  const [squadsSnap, existingSnapshotsSnap, statesSnap] = await Promise.all([
+    getDocs(query(collection(db, 'squads'), where('published', '==', true))),
+    getDocs(collection(db, 'matchdays', matchdayId, 'squads')),
+    getDocs(collection(db, 'managerTransferStates')),
+  ]);
+
+  const existingSnapshotUids = new Set(existingSnapshotsSnap.docs.map((d) => d.id));
+  const stateByUid = new Map(statesSnap.docs.map((d) => [d.id, d.data()]));
+  const writers: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+  let backfilledSnapshots = 0;
+  let includedManagers = 0;
+
+  for (const docSnap of squadsSnap.docs) {
+    const data = docSnap.data();
+    const uid = docSnap.id;
+    const playerIds = Array.isArray(data.playerIds) ? (data.playerIds as string[]) : [];
+    if (!playerIds.length) continue;
+
+    const initialNumber =
+      typeof data.initialMatchdayNumber === 'number' ? data.initialMatchdayNumber : undefined;
+    const isExcluded = initialNumber !== undefined && initialNumber > matchdayNumber;
+    if (isExcluded && !includeExcludedManagers) continue;
+
+    if (isExcluded && includeExcludedManagers) {
+      includedManagers += 1;
+      writers.push((batch) => {
+        batch.set(
+          doc(db, 'squads', uid),
+          {
+            initialMatchdayId: matchdayId,
+            initialMatchdayNumber: matchdayNumber,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
+      });
+      const st = stateByUid.get(uid);
+      if (st && typeof st.initialMatchdayNumber === 'number' && st.initialMatchdayNumber > matchdayNumber) {
+        writers.push((batch) => {
+          batch.set(
+            doc(db, 'managerTransferStates', uid),
+            {
+              initialMatchdayId: matchdayId,
+              initialMatchdayNumber: matchdayNumber,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true },
+          );
+        });
+      }
+    }
+
+    if (!existingSnapshotUids.has(uid)) {
+      backfilledSnapshots += 1;
+      writers.push((batch) => {
+        batch.set(doc(db, 'matchdays', matchdayId, 'squads', uid), {
+          uid,
+          username: String(data.username ?? ''),
+          matchdayId,
+          matchdayNumber,
+          playerIds,
+          startingXI: Array.isArray(data.startingXI) ? data.startingXI : [],
+          benchPlayerIds: Array.isArray(data.benchPlayerIds) ? data.benchPlayerIds : [],
+          captainId: String(data.captainId ?? ''),
+          viceCaptainId: String(data.viceCaptainId ?? ''),
+          published: true,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    }
+  }
+
+  if (writers.length > 0) {
+    writers.push((batch) => {
+      batch.set(doc(collection(db, 'transferAudit')), {
+        action: includeExcludedManagers
+          ? 'admin-include-managers-in-gameweek'
+          : 'admin-backfill-gameweek-snapshots',
+        actorUid,
+        matchdayId,
+        after: { backfilledSnapshots, includedManagers, matchdayNumber },
+        createdAt: serverTimestamp(),
+      });
+    });
+    await commitBatchedWrites(db, writers);
+  }
+
+  return { backfilledSnapshots, includedManagers };
 }

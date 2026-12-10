@@ -10,6 +10,8 @@ type PitchViewProps = {
   swapPlayerId?: string;
   transferMode?: boolean;
   pendingInIds?: Set<string>;
+  readOnly?: boolean;
+  pointsByPlayerId?: Record<string, number>;
 };
 
 const positionRows: Array<{ position: Position; label: string }> = [
@@ -61,6 +63,8 @@ export function PitchView({
   swapPlayerId = '',
   transferMode = false,
   pendingInIds,
+  readOnly = false,
+  pointsByPlayerId,
 }: PitchViewProps) {
   const starters = squad.startingXI
     .map((id) => players.find((player) => player.id === id))
@@ -84,37 +88,53 @@ export function PitchView({
             <div className="pitch-line-players">
               {playersInLine.map((player) => {
                 const isPendingIn = pendingInIds?.has(player.id) ?? false;
+                const playerPts = pointsByPlayerId?.[player.id];
+                const multiplier =
+                  player.id === squad.captainId && playerPts !== undefined ? 2 : 1;
+                const displayedPts =
+                  playerPts !== undefined ? playerPts * multiplier : undefined;
                 return (
                   <button
                     type="button"
                     key={player.id}
-                    className={`pitch-player${swapPlayerId === player.id ? ' swap-target' : ''}${isPendingIn ? ' transfer-in-highlight' : ''}`}
-                    onClick={() => onSwitch(player.id)}
+                    disabled={readOnly}
+                    className={`pitch-player${swapPlayerId === player.id ? ' swap-target' : ''}${isPendingIn ? ' transfer-in-highlight' : ''}${readOnly ? ' readonly' : ''}`}
+                    onClick={() => {
+                      if (!readOnly) onSwitch(player.id);
+                    }}
                     title={
-                      transferMode
-                        ? `${player.name}: select to transfer out`
-                        : `${player.name}: move to bench`
+                      readOnly
+                        ? `${player.name} (${player.club})`
+                        : transferMode
+                          ? `${player.name}: select to transfer out`
+                          : `${player.name}: move to bench`
                     }
                     aria-label={
-                      transferMode
-                        ? `${player.name}, ${player.position}. Select to replace`
-                        : `${player.name}, ${player.position}. Move to bench`
+                      readOnly
+                        ? `${player.name}, ${player.position}`
+                        : transferMode
+                          ? `${player.name}, ${player.position}. Select to replace`
+                          : `${player.name}, ${player.position}. Move to bench`
                     }
-                    aria-pressed={swapPlayerId === player.id}
+                    aria-pressed={readOnly ? undefined : swapPlayerId === player.id}
                   >
                     <PlayerAvatar player={player} className="pitch-player-avatar" />
                     {player.id === squad.captainId && <span className="captain-marker">C</span>}
                     {player.id === squad.viceCaptainId && <span className="vice-marker">V</span>}
                     {isPendingIn && <span className="transfer-new-badge">IN</span>}
                     <span className="pitch-player-name">{player.name.split(' ').slice(-1)[0]}</span>
-                    <span className="pitch-player-price">{player.price.toFixed(1)}</span>
-                    <span className="pitch-player-action">
-                      {transferMode ? (isPendingIn ? 'Pending IN' : 'Replace') : 'Move to bench'}
+                    <span className="pitch-player-price">
+                      {displayedPts !== undefined ? `${displayedPts} pts` : player.price.toFixed(1)}
                     </span>
+                    {!readOnly && (
+                      <span className="pitch-player-action">
+                        {transferMode ? (isPendingIn ? 'Pending IN' : 'Replace') : 'Move to bench'}
+                      </span>
+                    )}
                   </button>
                 );
               })}
-              {Array.from({ length: openSlots[position] }, (_, index) => (
+              {!readOnly && Array.from({ length: openSlots[position] }, (_, index) => (
                 <button
                   type="button"
                   key={`${position}-empty-${index}`}

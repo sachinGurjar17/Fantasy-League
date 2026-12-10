@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowLeftRight,
   ArrowRight,
   ArrowUp,
+  CalendarDays,
   Check,
   Clock3,
+  Eye,
   History,
   Lock,
   Plus,
@@ -29,19 +32,20 @@ import {
   type TransferHistoryRecord,
   type TransferPair,
 } from '../types';
-import { validateSquad } from '../lib/validation';
+import { scoreSquad, validateSquad } from '../lib/validation';
+import { snapshotRules, normalizeSeasonRules } from '../lib/seasonConfig';
 import { usePlayerPool } from '../hooks/usePlayerPool';
 import { PitchView } from '../components/squad/PitchView';
 import { PlayerAvatar } from '../components/PlayerAvatar';
 import { emptySquad } from '../app/model';
 import { FixturesSection } from '../components/FixturesSection';
-import { normalizeSeasonRules } from '../lib/seasonConfig';
 import {
   applyTransferPairsToSquad,
   calculateTransferSummary,
   formatTransferHitWarning,
   isTransferWindowOpen,
   MAX_FREE_TRANSFERS,
+  resolveEffectiveTransferBalance,
   validateTransferBatch,
 } from '../lib/transfers';
 import { confirmTransferBatch, saveSquadOrLineup } from '../lib/transferService';
@@ -51,7 +55,23 @@ import { selectUpcomingMatchday } from '../lib/gameweeks';
 const positionFilters = ['ALL', 'GK', 'DEF', 'MID', 'FWD'] as const;
 type PositionFilter = (typeof positionFilters)[number];
 type AddTarget = 'startingXI' | 'bench';
-type SquadMode = 'lineup' | 'transfers' | 'history';
+type SquadMode = 'current' | 'lineup' | 'transfers' | 'history' | 'fixtures';
+type PendingLeaveTarget =
+  | { type: 'tab'; mode: SquadMode }
+  | { type: 'route'; to: string };
+
+function squadsMatch(a: Squad, b: Squad) {
+  return (
+    a.captainId === b.captainId &&
+    a.viceCaptainId === b.viceCaptainId &&
+    a.playerIds.length === b.playerIds.length &&
+    a.playerIds.every((id, index) => id === b.playerIds[index]) &&
+    a.startingXI.length === b.startingXI.length &&
+    a.startingXI.every((id, index) => id === b.startingXI[index]) &&
+    a.benchPlayerIds.length === b.benchPlayerIds.length &&
+    a.benchPlayerIds.every((id, index) => id === b.benchPlayerIds[index])
+  );
+}
 
 function isValidStartingFormation(playerIds: string[], playersById: Map<string, Player>) {
   const counts: Record<Position, number> = { GK: 0, DEF: 0, MID: 0, FWD: 0 };
@@ -88,17 +108,31 @@ function parseFirestoreTime(value: unknown): string {
 }
 
 export function SquadBuilder() {
+  const navigate = useNavigate();
+  const location = useLocation();
   const { players: squadPlayers, loading: playersLoading, error: playersError } = usePlayerPool();
   const [rules, setRules] = useState<Rules>(DEFAULT_RULES);
   const [matchdayName, setMatchdayName] = useState('Select a matchday');
   const [matchdayId, setMatchdayId] = useState('');
+  const [matchdayNumber, setMatchdayNumber] = useState(0);
   const [matchdayStatus, setMatchdayStatus] = useState('draft');
   const [matchdayDeadline, setMatchdayDeadline] = useState<Date | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [sessionUsername, setSessionUsername] = useState('');
   const [hasSavedSquad, setHasSavedSquad] = useState(false);
   const [savedSquad, setSavedSquad] = useState<Squad>(emptySquad);
   const [squad, setSquad] = useState<Squad>(emptySquad);
   const [mode, setMode] = useState<SquadMode>('lineup');
+  const [pendingLeaveTarget, setPendingLeaveTarget] = useState<PendingLeaveTarget | null>(null);
+  const marketRef = useRef<HTMLElement | null>(null);
+
+  const [currentGwName, setCurrentGwName] = useState('');
+  const [currentGwStatus, setCurrentGwStatus] = useState('');
+  const [currentGwClosed, setCurrentGwClosed] = useState(false);
+  const [currentGwSquad, setCurrentGwSquad] = useState<Squad | null>(null);
+  const [currentGwPointsByPlayer, setCurrentGwPointsByPlayer] = useState<Record<string, number> | undefined>(undefined);
+  const [currentGwTotalPoints, setCurrentGwTotalPoints] = useState<number | null>(null);
+  const [currentGwDeduction, setCurrentGwDeduction] = useState(0);
 
   const [transferState, setTransferState] = useState<ManagerTransferState | null>(null);
   const [gwSummary, setGwSummary] = useState<GameweekTransferSummary | null>(null);
@@ -177,12 +211,17 @@ export function SquadBuilder() {
         const candidates = matchdays.map((item) => {
           const data = item.data();
           const deadlineDate: Date | null = data.deadline?.toDate ? data.deadline.toDate() : null;
+          const startAtDate: Date | null = data.startAt?.toDate ? data.startAt.toDate() : null;
+          const endAtDate: Date | null = data.endAt?.toDate ? data.endAt.toDate() : null;
           return {
             id: item.id,
             number: Number(data.number ?? 0),
             status: String(data.status ?? 'draft'),
             deadlineMs: deadlineDate ? deadlineDate.getTime() : null,
+            startAtMs: startAtDate ? startAtDate.getTime() : null,
+            endAtMs: endAtDate ? endAtDate.getTime() : null,
             autoGenerated: data.autoGenerated === true,
+            freeTransfersGranted: data.freeTransfersGranted === true,
             doc: item,
           };
         });
@@ -194,6 +233,7 @@ export function SquadBuilder() {
           const value = selectedMatchday.data();
           activeMdId = selectedMatchday.id;
           setMatchdayId(selectedMatchday.id);
+          setMatchdayNumber(Number(value.number ?? 0));
           setMatchdayName(String(value.name ?? selectedMatchday.id));
           setMatchdayStatus(String(value.status ?? 'draft'));
           const deadlineDate = value.deadline?.toDate ? value.deadline.toDate() : null;
@@ -220,12 +260,109 @@ export function SquadBuilder() {
           if (userSnap.exists()) {
             setSessionUsername(String(userSnap.data().username ?? ''));
           }
+          let loadedSavedSquad: Squad | null = null;
           if (squadSnap.exists()) {
             const loaded = squadSnap.data() as Squad;
+            loadedSavedSquad = loaded;
             setSavedSquad(loaded);
             setSquad(loaded);
             setHasSavedSquad(true);
           }
+
+          // Load current/latest started or published gameweek squad snapshot (read-only view).
+          const startedOrPublished = [...candidates]
+            .filter(
+              (c) =>
+                c.status === 'published' ||
+                (c.deadlineMs !== null && c.deadlineMs <= Date.now()),
+            )
+            .sort((a, b) => b.number - a.number);
+          const currentCandidate =
+            startedOrPublished.find((c) => c.autoGenerated || c.status === 'published') ??
+            startedOrPublished[0];
+
+          if (currentCandidate && loadedSavedSquad) {
+            const cData = currentCandidate.doc.data();
+            setCurrentGwName(String(cData.name ?? currentCandidate.id));
+            setCurrentGwStatus(currentCandidate.status);
+            setCurrentGwClosed(true);
+
+            const snapshotCandidates = startedOrPublished.filter(
+              (c) => c.number <= currentCandidate.number,
+            );
+            let resolvedSnapshot: Squad | null = null;
+            for (const sc of snapshotCandidates) {
+              const snap = await getDoc(
+                doc(firestore, 'matchdays', sc.id, 'squads', user.uid),
+              );
+              if (snap.exists() && Array.isArray(snap.data().playerIds)) {
+                resolvedSnapshot = snap.data() as Squad;
+                break;
+              }
+            }
+            const effectiveCurrentSquad = resolvedSnapshot ?? loadedSavedSquad;
+            setCurrentGwSquad(effectiveCurrentSquad);
+
+            if (currentCandidate.status === 'published') {
+              const [scoresSnap, transferSnap] = await Promise.all([
+                getDocs(collection(firestore, 'matchdays', currentCandidate.id, 'scores')),
+                getDoc(doc(firestore, 'matchdays', currentCandidate.id, 'transfers', user.uid)),
+              ]);
+              if (!active) return;
+              const ptsMap: Record<string, number> = {};
+              const playedMap: Record<string, boolean> = {};
+              const posMap: Record<string, Position> = {};
+              scoresSnap.docs.forEach((d) => {
+                const v = d.data();
+                if (typeof v.points === 'number' && typeof v.played === 'boolean') {
+                  ptsMap[d.id] = v.points;
+                  playedMap[d.id] = v.played;
+                  if (v.positionAtGameweek) posMap[d.id] = v.positionAtGameweek as Position;
+                }
+              });
+              const gwRules = snapshotRules(
+                cData.rulesSnapshot,
+                normalizeSeasonRules(config),
+              );
+              const canUsePos = effectiveCurrentSquad.playerIds.every((id) => posMap[id]);
+              const scored = scoreSquad(
+                effectiveCurrentSquad,
+                ptsMap,
+                playedMap,
+                gwRules.captainMultiplier,
+                gwRules.viceCaptainMultiplier,
+                canUsePos ? posMap : undefined,
+                gwRules.automaticSubstitutions,
+              );
+              const deduction = transferSnap.exists()
+                ? Number(transferSnap.data().pointsDeduction ?? 0)
+                : 0;
+              setCurrentGwPointsByPlayer(ptsMap);
+              setCurrentGwDeduction(deduction);
+              setCurrentGwTotalPoints(scored.totalPoints - deduction);
+            } else {
+              setCurrentGwPointsByPlayer(undefined);
+              setCurrentGwTotalPoints(null);
+              const transferSnap = await getDoc(
+                doc(firestore, 'matchdays', currentCandidate.id, 'transfers', user.uid),
+              );
+              if (active) {
+                setCurrentGwDeduction(
+                  transferSnap.exists() ? Number(transferSnap.data().pointsDeduction ?? 0) : 0,
+                );
+              }
+            }
+          } else if (loadedSavedSquad) {
+            setCurrentGwName(
+              selectedMatchday
+                ? String(selectedMatchday.data().name ?? selectedMatchday.id)
+                : 'Current squad',
+            );
+            setCurrentGwStatus('draft');
+            setCurrentGwClosed(false);
+            setCurrentGwSquad(loadedSavedSquad);
+          }
+
           await loadTransferData(user.uid, activeMdId);
         }
       } catch (error) {
@@ -244,11 +381,25 @@ export function SquadBuilder() {
     [squadPlayers],
   );
 
+  useEffect(() => {
+    if (!matchdayDeadline || matchdayStatus !== 'draft') return;
+    if (matchdayDeadline.getTime() <= Date.now()) {
+      setNowMs(Date.now());
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 10000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [matchdayDeadline, matchdayStatus]);
+
   const windowOpen = useMemo(
     () =>
       Boolean(matchdayId) &&
-      isTransferWindowOpen({ status: matchdayStatus, deadline: matchdayDeadline }),
-    [matchdayId, matchdayStatus, matchdayDeadline],
+      isTransferWindowOpen({ status: matchdayStatus, deadline: matchdayDeadline }, new Date(nowMs)),
+    [matchdayId, matchdayStatus, matchdayDeadline, nowMs],
   );
 
   const projectedSquad = useMemo(() => {
@@ -265,21 +416,20 @@ export function SquadBuilder() {
   const remainingBudget = rules.startingBudget - usedBudget;
   const validationErrors = validateSquad(displayedSquad, squadPlayers, rules);
 
-  const transfersReadyForGameweek = Boolean(
-    hasSavedSquad &&
-      transferState &&
-      matchdayId &&
-      transferState.currentMatchdayId === matchdayId,
+  const effectiveBalance = useMemo(
+    () =>
+      resolveEffectiveTransferBalance({
+        transferState,
+        gwSummary,
+        targetMatchdayId: matchdayId,
+        targetMatchdayNumber: matchdayNumber,
+      }),
+    [transferState, gwSummary, matchdayId, matchdayNumber],
   );
 
-  const openingFreeTransfers = gwSummary
-    ? gwSummary.openingFreeTransfers
-    : (transferState?.openingFreeTransfers ?? 1);
-  const confirmedTransfersInGw = gwSummary
-    ? gwSummary.transfersMade
-    : (transferState?.currentMatchdayId === matchdayId
-        ? transferState.transfersMadeInCurrentGw
-        : 0);
+  const transfersReadyForGameweek = Boolean(hasSavedSquad && effectiveBalance.ready);
+  const openingFreeTransfers = effectiveBalance.openingFreeTransfers;
+  const confirmedTransfersInGw = effectiveBalance.confirmedTransfersInGw;
 
   const transferSummary = useMemo(
     () =>
@@ -325,7 +475,81 @@ export function SquadBuilder() {
       `${player.name} ${player.club}`.toLowerCase().includes(search.toLowerCase()),
   );
 
+  const baselineSquad = hasSavedSquad ? savedSquad : emptySquad;
+  const hasUnsavedLineupChanges = !squadsMatch(squad, baselineSquad);
+  const hasUnsavedTransfers = pendingPairs.length > 0;
+  const hasUnsavedChanges = hasUnsavedLineupChanges || hasUnsavedTransfers;
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const handleDocumentClick = (event: MouseEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      const anchor = target?.closest('a[href]') as HTMLAnchorElement | null;
+      if (!anchor || anchor.target === '_blank' || anchor.hasAttribute('download')) return;
+      let targetUrl: URL;
+      try {
+        targetUrl = new URL(anchor.href, window.location.origin);
+      } catch {
+        return;
+      }
+      if (targetUrl.origin !== window.location.origin) return;
+      const nextPath = `${targetUrl.pathname}${targetUrl.search}${targetUrl.hash}`;
+      const currentPath = `${location.pathname}${location.search}${location.hash}`;
+      if (nextPath === currentPath) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      setPendingLeaveTarget({ type: 'route', to: nextPath });
+    };
+    document.addEventListener('click', handleDocumentClick, true);
+    return () => {
+      document.removeEventListener('click', handleDocumentClick, true);
+    };
+  }, [hasUnsavedChanges, location.pathname, location.search, location.hash]);
+
+  function applyLeaveTarget(target: PendingLeaveTarget) {
+    setMessage('');
+    setSwapPlayerId('');
+    setActiveTransferOutId('');
+    setPendingLeaveTarget(null);
+    if (target.type === 'tab') {
+      setMode(target.mode);
+    } else {
+      navigate(target.to);
+    }
+  }
+
   function switchMode(nextMode: SquadMode) {
+    if (nextMode === mode) return;
+    if (
+      (mode === 'lineup' && hasUnsavedLineupChanges) ||
+      (mode === 'transfers' && hasUnsavedTransfers)
+    ) {
+      setPendingLeaveTarget({ type: 'tab', mode: nextMode });
+      return;
+    }
     setMessage('');
     setSwapPlayerId('');
     setActiveTransferOutId('');
@@ -334,6 +558,10 @@ export function SquadBuilder() {
 
   function togglePlayer(player: Player) {
     setMessage('');
+    if (!windowOpen) {
+      setMessage('The gameweek deadline has passed. Squad changes and transfers are locked.');
+      return;
+    }
     if (hasSavedSquad) {
       if (mode !== 'transfers') {
         setMessage('Use the Transfers tab to replace players in your saved squad.');
@@ -443,6 +671,11 @@ export function SquadBuilder() {
     if (targetPlayer) {
       setPosition(targetPlayer.position);
     }
+    if (typeof window !== 'undefined' && window.innerWidth <= 1060 && marketRef.current) {
+      window.setTimeout(() => {
+        marketRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    }
   }
 
   function selectIncomingTransferPlayer(incoming: Player) {
@@ -505,6 +738,10 @@ export function SquadBuilder() {
   }
 
   function toggleStarter(playerId: string) {
+    if (!windowOpen) {
+      setMessage('The gameweek deadline has passed. Your team is locked until the next gameweek opens.');
+      return;
+    }
     if (mode === 'transfers' && hasSavedSquad) {
       handleSelectOutgoingForTransfer(playerId);
       return;
@@ -602,10 +839,12 @@ export function SquadBuilder() {
   }
 
   function setCaptain(field: 'captainId' | 'viceCaptainId', value: string) {
+    if (!windowOpen) return;
     setSquad((previous) => ({ ...previous, [field]: value }));
   }
 
   function moveBenchPlayer(playerId: string, offset: -1 | 1) {
+    if (!windowOpen) return;
     setSquad((previous) => {
       const index = previous.benchPlayerIds.indexOf(playerId);
       const nextIndex = index + offset;
@@ -632,19 +871,19 @@ export function SquadBuilder() {
     setMessage('');
   }
 
-  async function saveSquad() {
+  async function saveSquad(): Promise<boolean> {
     const errors = validateSquad(squad, squadPlayers, rules);
     if (errors.length) {
       setMessage(errors[0]);
-      return;
+      return false;
     }
     if (!db || !auth?.currentUser) {
       setMessage('Connect Firebase before saving your squad.');
-      return;
+      return false;
     }
     if (!matchdayId || !windowOpen) {
       setMessage('The gameweek deadline has passed. Squad changes are locked.');
-      return;
+      return false;
     }
 
     setSaving(true);
@@ -675,12 +914,33 @@ export function SquadBuilder() {
           ? 'Your initial squad is saved with 1 free transfer available.'
           : 'Your line-up is saved. Changing starters, bench order, or captains does not use transfers.',
       );
+      return true;
     } catch (error) {
       const detail = error instanceof Error ? error.message : 'Unable to save your squad.';
       setMessage(detail);
+      return false;
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleSaveAndContinue() {
+    if (!pendingLeaveTarget) return;
+    const saved = await saveSquad();
+    if (saved) {
+      applyLeaveTarget(pendingLeaveTarget);
+    }
+  }
+
+  function handleDiscardAndContinue() {
+    if (!pendingLeaveTarget) return;
+    if (hasUnsavedLineupChanges) {
+      setSquad(hasSavedSquad ? savedSquad : emptySquad);
+    }
+    if (hasUnsavedTransfers) {
+      setPendingPairs([]);
+    }
+    applyLeaveTarget(pendingLeaveTarget);
   }
 
   function openConfirmTransfersModal() {
@@ -768,75 +1028,144 @@ export function SquadBuilder() {
       <header className="squad-page-header">
         <div>
           <div className="eyebrow">
-            SQUAD SELECTION <span className="eyebrow-rule" /> {matchdayName.toUpperCase()}
+            {mode === 'current'
+              ? `CURRENT GAMEWEEK · ${(currentGwName || matchdayName).toUpperCase()}`
+              : mode === 'fixtures'
+                ? 'ISL SCHEDULE'
+                : `UPCOMING GAMEWEEK · ${matchdayName.toUpperCase()}`}
           </div>
-          <h1>{mode === 'transfers' ? 'Make transfers' : mode === 'history' ? 'Transfer history' : 'Pick your team'}</h1>
+          <h1>
+            {mode === 'current'
+              ? 'Current squad'
+              : mode === 'transfers'
+                ? 'Transfers'
+                : mode === 'history'
+                  ? 'Transfer history'
+                  : mode === 'fixtures'
+                    ? 'Gameweek fixtures'
+                    : 'Pick team'}
+          </h1>
           <p>
-            {hasSavedSquad
-              ? 'Manage your starting XI and captains, or confirm transfers before the gameweek deadline.'
-              : 'Build your 15, arrange your starting XI, and choose a captain for this gameweek.'}
+            {mode === 'current'
+              ? 'Read-only view of your locked squad for the current gameweek.'
+              : mode === 'transfers'
+                ? 'Replace players in your squad before the gameweek deadline.'
+                : mode === 'history'
+                  ? 'Review your confirmed transfers and points deductions.'
+                  : mode === 'fixtures'
+                    ? 'Upcoming and completed Indian Super League fixtures.'
+                    : hasSavedSquad
+                      ? 'Set your starting XI, bench order, and captains for the upcoming gameweek.'
+                      : 'Build your 15-player squad, starting XI, and captains.'}
           </p>
         </div>
         <div className="squad-header-budget">
-          <span>REMAINING BUDGET</span>
+          <span>{mode === 'current' && currentGwTotalPoints !== null ? 'GW NET POINTS' : 'IN THE BANK'}</span>
           <strong>
-            {remainingBudget.toFixed(1)} <small>CR</small>
+            {mode === 'current' && currentGwTotalPoints !== null ? (
+              <>
+                {currentGwTotalPoints} <small>PTS</small>
+              </>
+            ) : (
+              <>
+                {remainingBudget.toFixed(1)} <small>CR</small>
+              </>
+            )}
           </strong>
           <span>
-            {displayedCost} / {rules.startingBudget.toFixed(1)} used
+            {mode === 'current' && currentGwTotalPoints !== null
+              ? currentGwDeduction > 0
+                ? `Includes −${currentGwDeduction} transfer hit`
+                : `${currentGwName} published score`
+              : `${displayedCost} / ${rules.startingBudget.toFixed(1)} CR used`}
           </span>
         </div>
       </header>
 
-      {hasSavedSquad && (
-        <div className="squad-mode-tabs" role="tablist" aria-label="Squad management sections">
+      <div className="squad-mode-tabs" role="tablist" aria-label="Squad management sections">
+        {hasSavedSquad && (
           <button
             type="button"
             role="tab"
-            aria-selected={mode === 'lineup'}
-            className={mode === 'lineup' ? 'active' : ''}
-            onClick={() => switchMode('lineup')}
+            aria-selected={mode === 'current'}
+            className={mode === 'current' ? 'active' : ''}
+            onClick={() => switchMode('current')}
           >
-            <Shirt size={15} /> Line-up &amp; Captain
+            <Eye size={15} /> Current GW
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'transfers'}
-            className={mode === 'transfers' ? 'active' : ''}
-            onClick={() => switchMode('transfers')}
-          >
-            <ArrowLeftRight size={15} /> Transfers
-            {transferState && (
-              <span className="tab-badge">
-                {transferSummary.availableFreeTransfersBeforeBatch}/{MAX_FREE_TRANSFERS} FT
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'history'}
-            className={mode === 'history' ? 'active' : ''}
-            onClick={() => switchMode('history')}
-          >
-            <History size={15} /> Transfer history
-            {transferHistory.length > 0 && (
-              <span className="tab-badge">{transferHistory.length}</span>
-            )}
-          </button>
-        </div>
-      )}
+        )}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'lineup'}
+          className={mode === 'lineup' ? 'active' : ''}
+          onClick={() => switchMode('lineup')}
+        >
+          <Shirt size={15} /> Pick team
+          {hasUnsavedLineupChanges && <span className="tab-badge">Unsaved</span>}
+        </button>
+        {hasSavedSquad && (
+          <>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'transfers'}
+              className={mode === 'transfers' ? 'active' : ''}
+              onClick={() => switchMode('transfers')}
+            >
+              <ArrowLeftRight size={15} /> Transfers
+              {transferState && (
+                <span className="tab-badge">
+                  {transferSummary.availableFreeTransfersBeforeBatch}/{MAX_FREE_TRANSFERS} FT
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'history'}
+              className={mode === 'history' ? 'active' : ''}
+              onClick={() => switchMode('history')}
+            >
+              <History size={15} /> History
+              {transferHistory.length > 0 && (
+                <span className="tab-badge">{transferHistory.length}</span>
+              )}
+            </button>
+          </>
+        )}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'fixtures'}
+          className={mode === 'fixtures' ? 'active' : ''}
+          onClick={() => switchMode('fixtures')}
+        >
+          <CalendarDays size={15} /> Fixtures
+        </button>
+      </div>
 
-      {!windowOpen && matchdayId && (
+      {mode === 'current' && hasSavedSquad && currentGwName && currentGwClosed && (
         <div className="squad-lock-banner" role="status">
           <Lock size={16} />
           <span>
-            <strong>{matchdayName} transfer window is closed.</strong>{' '}
-            {matchdayStatus === 'published'
+            <strong>{currentGwName} transfer window is closed.</strong>{' '}
+            {currentGwStatus === 'published'
               ? 'This gameweek has been published.'
               : 'The gameweek deadline has passed.'}{' '}
-            Your confirmed squad snapshot and transfer history are locked until the next gameweek opens.
+            Your confirmed squad snapshot and transfer history for {currentGwName} are locked. Use{' '}
+            <b>Pick team</b> or <b>Transfers</b> for {matchdayName}.
+          </span>
+        </div>
+      )}
+
+      {!windowOpen && matchdayId && (mode === 'lineup' || mode === 'transfers') && (
+        <div className="squad-lock-banner" role="status">
+          <Lock size={16} />
+          <span>
+            <strong>No upcoming transfer window is open right now.</strong>{' '}
+            Your confirmed squad snapshot and transfer history remain preserved until the next
+            gameweek schedule opens.
           </span>
         </div>
       )}
@@ -855,9 +1184,127 @@ export function SquadBuilder() {
         </div>
       )}
 
-      <FixturesSection className="squad-fixtures" />
-
-      {mode === 'history' && hasSavedSquad ? (
+      {mode === 'fixtures' ? (
+        <FixturesSection className="squad-fixtures" />
+      ) : mode === 'current' && hasSavedSquad ? (
+        <div className="squad-builder-layout">
+          <section className="squad-main-column">
+            <div className="squad-section-heading">
+              <div>
+                <span className="section-kicker">
+                  {currentGwStatus === 'published' ? 'FINAL GAMEWEEK SQUAD' : 'LOCKED GAMEWEEK SQUAD'}
+                </span>
+                <h2>
+                  {currentGwName || 'Current gameweek'}{' '}
+                  <span>{(currentGwSquad ?? savedSquad).startingXI.length}/{rules.startingXI}</span>
+                </h2>
+              </div>
+              <span className="deadline-chip">
+                <Lock size={14} /> Read-only view
+              </span>
+            </div>
+            <PitchView
+              squad={currentGwSquad ?? savedSquad}
+              players={squadPlayers}
+              onSwitch={() => {}}
+              onAdd={() => {}}
+              readOnly
+              pointsByPlayerId={currentGwPointsByPlayer}
+            />
+            <section className="bench-panel">
+              <div className="bench-panel-heading">
+                <div>
+                  <span className="section-kicker">SUBSTITUTES</span>
+                  <h3>
+                    Bench <span>{(currentGwSquad ?? savedSquad).benchPlayerIds.length}/4</span>
+                  </h3>
+                </div>
+                <p>Substitutes auto-enter in order if a starter plays 0 minutes.</p>
+              </div>
+              <div className="bench-cards">
+                {(currentGwSquad ?? savedSquad).benchPlayerIds.map((id, index) => {
+                  const player = playersById.get(id);
+                  if (!player) return null;
+                  const pts = currentGwPointsByPlayer?.[id];
+                  return (
+                    <div className="bench-slot" key={id}>
+                      <div className="bench-player-card readonly">
+                        <span className="bench-order">{index + 1}</span>
+                        <span className={`position-badge ${player.position.toLowerCase()}`}>
+                          {player.position}
+                        </span>
+                        <PlayerAvatar player={player} className="bench-player-avatar" />
+                        <span className="bench-player-info">
+                          <strong>{player.name}</strong>
+                          <small>{player.club}</small>
+                        </span>
+                        <span className="bench-player-price">
+                          {pts !== undefined ? `${pts} pts` : `${player.price.toFixed(1)}`}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </section>
+          <aside className="squad-side-column">
+            <section className="squad-summary-card">
+              <div className="summary-card-title">
+                <span className="summary-icon">
+                  <Eye size={18} />
+                </span>
+                <div>
+                  <span className="section-kicker">GAMEWEEK SUMMARY</span>
+                  <h2>{currentGwName || 'Current squad'}</h2>
+                </div>
+              </div>
+              <div className="budget-breakdown" style={{ marginTop: 14 }}>
+                <div>
+                  <span>Status</span>
+                  <strong>{currentGwStatus === 'published' ? 'Published' : 'Active / Locked'}</strong>
+                </div>
+                <div>
+                  <span>{currentGwTotalPoints !== null ? 'Net points' : 'Transfer hit'}</span>
+                  <strong>
+                    {currentGwTotalPoints !== null
+                      ? `${currentGwTotalPoints} pts`
+                      : currentGwDeduction > 0
+                        ? `−${currentGwDeduction} pts`
+                        : '0 pts'}
+                  </strong>
+                </div>
+              </div>
+              <div className="position-breakdown">
+                <div className="position-count-row">
+                  <span className="position-badge mid">C</span>
+                  <span>Captain (2×)</span>
+                  <strong>{playersById.get((currentGwSquad ?? savedSquad).captainId)?.name ?? '—'}</strong>
+                </div>
+                <div className="position-count-row">
+                  <span className="position-badge def">VC</span>
+                  <span>Vice-captain</span>
+                  <strong>{playersById.get((currentGwSquad ?? savedSquad).viceCaptainId)?.name ?? '—'}</strong>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="button save-squad-button"
+                onClick={() => switchMode('lineup')}
+              >
+                Pick next gameweek <ArrowRight size={16} />
+              </button>
+              <button
+                type="button"
+                className="button secondary save-squad-button"
+                onClick={() => switchMode('transfers')}
+              >
+                Make transfers <ArrowLeftRight size={16} />
+              </button>
+            </section>
+          </aside>
+        </div>
+      ) : mode === 'history' && hasSavedSquad ? (
         <section className="transfer-history-panel">
           <div className="transfer-summary-grid">
             <div className="transfer-summary-tile">
@@ -1271,7 +1718,8 @@ export function SquadBuilder() {
               </section>
             )}
 
-            <section className="player-picker">
+            {(!hasSavedSquad || mode === 'transfers') && (
+              <section className="player-picker" ref={marketRef}>
               <div className="player-picker-header">
                 <div>
                   <span className="section-kicker">PLAYER MARKET</span>
@@ -1510,12 +1958,11 @@ export function SquadBuilder() {
               )}
               <p className="picker-hint">
                 {hasSavedSquad
-                  ? mode === 'transfers'
-                    ? 'Select a squad player on the pitch or bench, then pick a same-position replacement.'
-                    : 'Switch to the Transfers tab to replace players in your squad.'
+                  ? 'Select a squad player on the pitch or bench, then pick a same-position replacement.'
                   : 'Choose a position above, then add players directly to the XI or bench.'}
               </p>
             </section>
+            )}
 
             {mode !== 'transfers' && (
               <section className="squad-summary-card">
@@ -1633,6 +2080,15 @@ export function SquadBuilder() {
                       : 'Save your squad'}{' '}
                   {saving ? null : <ArrowRight size={17} />}
                 </button>
+                {hasSavedSquad && (
+                  <button
+                    type="button"
+                    className="button secondary save-squad-button"
+                    onClick={() => switchMode('transfers')}
+                  >
+                    Make transfers <ArrowLeftRight size={16} />
+                  </button>
+                )}
                 <p className="squad-lock-note">
                   <Clock3 size={14} /> Changes are allowed until the gameweek deadline.
                 </p>
@@ -1743,6 +2199,82 @@ export function SquadBuilder() {
                 {confirmingTransfers ? 'Confirming…' : 'Confirm transfers'}{' '}
                 {confirmingTransfers ? null : <Check size={15} />}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {pendingLeaveTarget && (
+        <div className="modal-backdrop">
+          <div className="edit-modal preview-modal" role="dialog" aria-modal="true">
+            <button
+              type="button"
+              className="modal-close"
+              aria-label="Stay on page"
+              disabled={saving}
+              onClick={() => setPendingLeaveTarget(null)}
+            >
+              <X size={18} />
+            </button>
+            <div className="eyebrow">UNSAVED CHANGES</div>
+            <h3>
+              {hasUnsavedTransfers && mode === 'transfers'
+                ? 'Unconfirmed transfers'
+                : 'Save your team before leaving?'}
+            </h3>
+            <p>
+              {hasUnsavedTransfers && mode === 'transfers'
+                ? `You have ${pendingPairs.length} pending replacement(s) that have not been confirmed yet.`
+                : `You have unsaved changes to your ${
+                    hasSavedSquad ? 'starting XI, bench order, or captains' : 'squad'
+                  }. Save them before leaving?`}
+            </p>
+            {hasUnsavedLineupChanges && validationErrors.length > 0 && (
+              <div className="squad-validation">
+                <strong>Cannot save yet</strong>
+                <p>
+                  <X size={14} /> {validationErrors[0]}
+                </p>
+              </div>
+            )}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="button secondary"
+                disabled={saving}
+                onClick={() => setPendingLeaveTarget(null)}
+              >
+                Keep editing
+              </button>
+              <button
+                type="button"
+                className="button secondary"
+                disabled={saving}
+                onClick={handleDiscardAndContinue}
+              >
+                Discard changes
+              </button>
+              {hasUnsavedTransfers && mode === 'transfers' ? (
+                <button
+                  type="button"
+                  className="button"
+                  disabled={!transferValidation.valid || !windowOpen}
+                  onClick={() => {
+                    setPendingLeaveTarget(null);
+                    openConfirmTransfersModal();
+                  }}
+                >
+                  Review &amp; confirm <ArrowRight size={15} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="button"
+                  disabled={saving || !windowOpen || validationErrors.length > 0}
+                  onClick={() => void handleSaveAndContinue()}
+                >
+                  {saving ? 'Saving…' : 'Save & continue'} <Check size={15} />
+                </button>
+              )}
             </div>
           </div>
         </div>

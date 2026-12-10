@@ -14,6 +14,60 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/matchdays/$(fixture.fantasyMatchdayId))
         && get(/databases/$(database)/documents/matchdays/$(fixture.fantasyMatchdayId)).data.status == 'published';
     }
+    function seasonTransfersInitialized() {
+      return exists(/databases/$(database)/documents/config/season)
+        && get(/databases/$(database)/documents/config/season).data.get('transfersInitialized', false) == true;
+    }
+    function matchdayClosed(matchdayId) {
+      return matchdayId is string
+        && exists(/databases/$(database)/documents/matchdays/$(matchdayId))
+        && (
+          get(/databases/$(database)/documents/matchdays/$(matchdayId)).data.status == 'published'
+          || (
+            get(/databases/$(database)/documents/matchdays/$(matchdayId)).data.deadline is timestamp
+            && request.time >= get(/databases/$(database)/documents/matchdays/$(matchdayId)).data.deadline
+          )
+        );
+    }
+    function configuredMatchdayStillOpen() {
+      let mdId = get(/databases/$(database)/documents/config/season).data.get('currentMatchdayId', '');
+      return mdId != ''
+        && exists(/databases/$(database)/documents/matchdays/$(mdId))
+        && get(/databases/$(database)/documents/matchdays/$(mdId)).data.status == 'draft'
+        && get(/databases/$(database)/documents/matchdays/$(mdId)).data.deadline is timestamp
+        && request.time < get(/databases/$(database)/documents/matchdays/$(mdId)).data.deadline;
+    }
+    function isConfiguredActiveMatchday(matchdayId) {
+      return !seasonTransfersInitialized()
+        || !configuredMatchdayStillOpen()
+        || get(/databases/$(database)/documents/config/season).data.get('currentMatchdayId', '') == matchdayId;
+    }
+    function matchdayOpen(matchdayId) {
+      return matchdayId is string
+        && isConfiguredActiveMatchday(matchdayId)
+        && exists(/databases/$(database)/documents/matchdays/$(matchdayId))
+        && get(/databases/$(database)/documents/matchdays/$(matchdayId)).data.status == 'draft'
+        && get(/databases/$(database)/documents/matchdays/$(matchdayId)).data.deadline is timestamp
+        && request.time < get(/databases/$(database)/documents/matchdays/$(matchdayId)).data.deadline;
+    }
+    function validSquadCore(data) {
+      return data.username is string
+        && data.playerIds is list
+        && data.playerIds.size() == 15
+        && data.playerIds.toSet().size() == 15
+        && data.startingXI is list
+        && data.startingXI.size() == 11
+        && data.benchPlayerIds is list
+        && data.benchPlayerIds.size() == 4
+        && data.captainId is string
+        && data.viceCaptainId is string
+        && data.captainId != data.viceCaptainId
+        && data.startingXI.hasAll([data.captainId, data.viceCaptainId])
+        && data.playerIds.toSet().hasAll(data.startingXI)
+        && data.playerIds.toSet().hasAll(data.benchPlayerIds)
+        && !data.startingXI.toSet().hasAny(data.benchPlayerIds)
+        && data.published == true;
+    }
 
     // Provision only in Firebase Console or another trusted operator environment.
     match /admins/{uid} { allow read: if self(uid) || admin(); allow write: if false; }
@@ -50,28 +104,134 @@ service cloud.firestore {
     }
     match /squads/{uid} {
       allow read: if self(uid) || resource.data.published == true || admin();
-      allow create, update: if self(uid)
-        && request.resource.data.keys().hasOnly(['username','playerIds','startingXI','benchPlayerIds','captainId','viceCaptainId','matchdayId','published','updatedAt'])
-        && request.resource.data.username is string
-        && request.resource.data.playerIds is list
-        && request.resource.data.playerIds.size() == 15
-        && request.resource.data.playerIds.toSet().size() == 15
-        && request.resource.data.startingXI is list
-        && request.resource.data.startingXI.size() == 11
-        && request.resource.data.benchPlayerIds is list
-        && request.resource.data.benchPlayerIds.size() == 4
-        && request.resource.data.captainId is string
-        && request.resource.data.viceCaptainId is string
-        && request.resource.data.captainId != request.resource.data.viceCaptainId
-        && request.resource.data.startingXI.hasAll([request.resource.data.captainId,request.resource.data.viceCaptainId])
-        && request.resource.data.playerIds.toSet().hasAll(request.resource.data.startingXI)
-        && request.resource.data.playerIds.toSet().hasAll(request.resource.data.benchPlayerIds)
-        && !request.resource.data.startingXI.toSet().hasAny(request.resource.data.benchPlayerIds)
-        && request.resource.data.published == true
-        && exists(/databases/$(database)/documents/matchdays/$(request.resource.data.matchdayId))
-        && get(/databases/$(database)/documents/matchdays/$(request.resource.data.matchdayId)).data.status == 'draft'
-        && request.time < get(/databases/$(database)/documents/matchdays/$(request.resource.data.matchdayId)).data.deadline;
+      allow create: if self(uid)
+        && request.resource.data.keys().hasOnly(['username','playerIds','startingXI','benchPlayerIds','captainId','viceCaptainId','matchdayId','initialMatchdayId','initialMatchdayNumber','transferVersion','published','updatedAt'])
+        && validSquadCore(request.resource.data)
+        && request.resource.data.get('transferVersion', 0) == 0
+        && matchdayOpen(request.resource.data.matchdayId);
+      allow update: if admin() || (
+        self(uid)
+        && request.resource.data.keys().hasOnly(['username','playerIds','startingXI','benchPlayerIds','captainId','viceCaptainId','matchdayId','initialMatchdayId','initialMatchdayNumber','transferVersion','published','updatedAt'])
+        && validSquadCore(request.resource.data)
+        && matchdayOpen(request.resource.data.matchdayId)
+        && (!('initialMatchdayNumber' in resource.data) || request.resource.data.get('initialMatchdayNumber', null) == resource.data.initialMatchdayNumber)
+        && (
+          (
+            request.resource.data.playerIds.toSet() == resource.data.playerIds.toSet()
+            && request.resource.data.get('transferVersion', 0) == resource.data.get('transferVersion', 0)
+          ) || (
+            request.resource.data.get('transferVersion', 0) == resource.data.get('transferVersion', 0) + 1
+            && exists(/databases/$(database)/documents/managerTransferStates/$(uid))
+            && existsAfter(/databases/$(database)/documents/matchdays/$(request.resource.data.matchdayId)/transfers/$(uid))
+            && existsAfter(/databases/$(database)/documents/managerTransferStates/$(uid))
+            && getAfter(/databases/$(database)/documents/managerTransferStates/$(uid)).data.currentMatchdayId == request.resource.data.matchdayId
+            && getAfter(/databases/$(database)/documents/managerTransferStates/$(uid)).data.transfersMadeInCurrentGw == (
+              get(/databases/$(database)/documents/managerTransferStates/$(uid)).data.currentMatchdayId == request.resource.data.matchdayId
+                ? get(/databases/$(database)/documents/managerTransferStates/$(uid)).data.transfersMadeInCurrentGw
+                  + request.resource.data.playerIds.toSet().difference(resource.data.playerIds.toSet()).size()
+                : request.resource.data.playerIds.toSet().difference(resource.data.playerIds.toSet()).size()
+            )
+          )
+        )
+      );
       allow delete: if false;
+    }
+    match /managerTransferStates/{uid} {
+      allow read: if self(uid) || admin();
+      allow create: if admin() || (
+        self(uid)
+        && !exists(/databases/$(database)/documents/squads/$(uid))
+        && !exists(/databases/$(database)/documents/managerTransferStates/$(uid))
+        && matchdayOpen(request.resource.data.currentMatchdayId)
+        && request.resource.data.uid == uid
+        && request.resource.data.openingFreeTransfers == 1
+        && request.resource.data.remainingFreeTransfers == 1
+        && request.resource.data.transfersMadeInCurrentGw == 0
+        && request.resource.data.pointsDeductionInCurrentGw == 0
+      );
+      allow update: if admin() || (
+        self(uid)
+        && matchdayOpen(request.resource.data.currentMatchdayId)
+        && request.resource.data.uid == uid
+        && (
+          (
+            request.resource.data.currentMatchdayId == resource.data.currentMatchdayId
+            && request.resource.data.openingFreeTransfers == resource.data.openingFreeTransfers
+            && request.resource.data.transfersMadeInCurrentGw > resource.data.transfersMadeInCurrentGw
+          ) || (
+            request.resource.data.currentMatchdayId != resource.data.currentMatchdayId
+            && matchdayClosed(resource.data.currentMatchdayId)
+            && get(/databases/$(database)/documents/matchdays/$(request.resource.data.currentMatchdayId)).data.number > resource.data.currentMatchdayNumber
+            && request.resource.data.currentMatchdayNumber == get(/databases/$(database)/documents/matchdays/$(request.resource.data.currentMatchdayId)).data.number
+            && request.resource.data.openingFreeTransfers == (
+              resource.data.remainingFreeTransfers + (request.resource.data.currentMatchdayNumber - resource.data.currentMatchdayNumber) > 5
+                ? 5
+                : resource.data.remainingFreeTransfers + (request.resource.data.currentMatchdayNumber - resource.data.currentMatchdayNumber)
+            )
+            && request.resource.data.transfersMadeInCurrentGw >= 0
+          )
+        )
+        && request.resource.data.remainingFreeTransfers == (
+          request.resource.data.openingFreeTransfers > request.resource.data.transfersMadeInCurrentGw
+            ? request.resource.data.openingFreeTransfers - request.resource.data.transfersMadeInCurrentGw
+            : 0
+        )
+        && request.resource.data.pointsDeductionInCurrentGw == (
+          request.resource.data.transfersMadeInCurrentGw > request.resource.data.openingFreeTransfers
+            ? (request.resource.data.transfersMadeInCurrentGw - request.resource.data.openingFreeTransfers) * 4
+            : 0
+        )
+      );
+      allow delete: if false;
+    }
+    match /transferHistory/{recordId} {
+      allow get: if admin() || (signedIn() && (resource == null || resource.data.uid == request.auth.uid));
+      allow list: if admin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if admin() || (
+        signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && matchdayOpen(request.resource.data.matchdayId)
+        && request.resource.data.status == 'confirmed'
+        && request.resource.data.playerOutPosition in ['GK','DEF','MID','FWD']
+        && request.resource.data.playerOutPosition == request.resource.data.playerInPosition
+        && request.resource.data.playerOutId != request.resource.data.playerInId
+        && request.resource.data.pointsDeduction in [0, 4]
+        && request.resource.data.usedFreeTransfer is bool
+        && request.resource.data.isExtraTransfer == !request.resource.data.usedFreeTransfer
+      );
+      allow update: if admin();
+      allow delete: if false;
+    }
+    match /freeTransferGrants/{grantId} {
+      allow get: if admin() || (signedIn() && (resource == null || resource.data.uid == request.auth.uid));
+      allow list: if admin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if admin() || (
+        signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && grantId == request.resource.data.matchdayId + '_' + request.auth.uid
+        && !exists(/databases/$(database)/documents/freeTransferGrants/$(grantId))
+        && (
+          (
+            request.resource.data.grantType == 'initial_squad_creation'
+            && request.resource.data.newAvailableFreeTransfers == 1
+          ) || (
+            request.resource.data.grantType == 'gameweek_rollover'
+            && matchdayOpen(request.resource.data.matchdayId)
+            && exists(/databases/$(database)/documents/managerTransferStates/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/managerTransferStates/$(request.auth.uid))
+            && getAfter(/databases/$(database)/documents/managerTransferStates/$(request.auth.uid)).data.currentMatchdayId == request.resource.data.matchdayId
+            && getAfter(/databases/$(database)/documents/managerTransferStates/$(request.auth.uid)).data.openingFreeTransfers == request.resource.data.newAvailableFreeTransfers
+          )
+        )
+      );
+      allow update, delete: if false;
+    }
+    match /transferAudit/{auditId} {
+      allow read: if admin();
+      allow create: if admin()
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.action is string;
+      allow update, delete: if false;
     }
     match /matchdays/{matchdayId} {
       allow read: if true;
@@ -83,6 +243,59 @@ service cloud.firestore {
         && request.resource.data.status == 'draft';
       allow update: if admin();
       allow delete: if false;
+      match /squads/{uid} {
+        allow read: if self(uid) || resource.data.published == true || admin();
+        allow create, update: if admin() || (
+          self(uid)
+          && matchdayOpen(matchdayId)
+          && validSquadCore(request.resource.data)
+          && request.resource.data.uid == uid
+          && request.resource.data.matchdayId == matchdayId
+          && existsAfter(/databases/$(database)/documents/squads/$(uid))
+          && getAfter(/databases/$(database)/documents/squads/$(uid)).data.playerIds.toSet() == request.resource.data.playerIds.toSet()
+          && getAfter(/databases/$(database)/documents/squads/$(uid)).data.startingXI == request.resource.data.startingXI
+          && getAfter(/databases/$(database)/documents/squads/$(uid)).data.captainId == request.resource.data.captainId
+          && getAfter(/databases/$(database)/documents/squads/$(uid)).data.viceCaptainId == request.resource.data.viceCaptainId
+        );
+        allow delete: if false;
+      }
+      match /transfers/{uid} {
+        allow read: if self(uid) || admin() || get(/databases/$(database)/documents/matchdays/$(matchdayId)).data.status == 'published';
+        allow create, update: if admin() || (
+          self(uid)
+          && matchdayOpen(matchdayId)
+          && request.resource.data.uid == uid
+          && request.resource.data.matchdayId == matchdayId
+          && request.resource.data.openingFreeTransfers is int
+          && request.resource.data.openingFreeTransfers >= 0
+          && request.resource.data.openingFreeTransfers <= 5
+          && request.resource.data.transfersMade is int
+          && request.resource.data.transfersMade >= 0
+          && request.resource.data.freeTransfersUsed == (
+            request.resource.data.transfersMade < request.resource.data.openingFreeTransfers
+              ? request.resource.data.transfersMade
+              : request.resource.data.openingFreeTransfers
+          )
+          && request.resource.data.extraTransfers == (
+            request.resource.data.transfersMade > request.resource.data.openingFreeTransfers
+              ? request.resource.data.transfersMade - request.resource.data.openingFreeTransfers
+              : 0
+          )
+          && request.resource.data.pointsDeduction == request.resource.data.extraTransfers * 4
+          && request.resource.data.remainingFreeTransfers == request.resource.data.openingFreeTransfers - request.resource.data.freeTransfersUsed
+          && (
+            !exists(/databases/$(database)/documents/matchdays/$(matchdayId)/transfers/$(uid))
+            || (
+              request.resource.data.openingFreeTransfers == resource.data.openingFreeTransfers
+              && request.resource.data.transfersMade >= resource.data.transfersMade
+            )
+          )
+          && existsAfter(/databases/$(database)/documents/managerTransferStates/$(uid))
+          && getAfter(/databases/$(database)/documents/managerTransferStates/$(uid)).data.openingFreeTransfers == request.resource.data.openingFreeTransfers
+          && getAfter(/databases/$(database)/documents/managerTransferStates/$(uid)).data.transfersMadeInCurrentGw == request.resource.data.transfersMade
+        );
+        allow delete: if false;
+      }
       match /scoreAudit/{auditId} {
         allow read: if admin();
         allow create: if admin()
