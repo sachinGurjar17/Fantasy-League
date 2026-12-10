@@ -315,6 +315,10 @@ service cloud.firestore {
           && request.resource.data.played is bool;
         allow delete: if admin();
       }
+      match /summary/{docId} {
+        allow read: if admin() || (docId == 'scores' && get(/databases/$(database)/documents/matchdays/$(matchdayId)).data.status == 'published');
+        allow write: if admin();
+      }
     }
     match /scoreDrafts/{matchdayId}/scores/{playerId} {
       allow read: if admin();
@@ -407,6 +411,10 @@ service cloud.firestore {
       }
     }
     match /publicFixtures/{fixtureId} { allow read: if true; allow write: if false; }
+    match /publicCatalog/{docId} {
+      allow read: if docId in ['players', 'fixtures'];
+      allow write: if admin();
+    }
     match /integrations/{document} {
       allow read: if admin() && (document == 'goalApi' || document == 'apiFootball');
       allow write: if false;

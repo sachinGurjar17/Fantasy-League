@@ -12,6 +12,7 @@ import {
 import { db } from '../../firebase';
 import { PlayerAvatar } from '../PlayerAvatar';
 import { samePlayerIdentity } from '../../lib/playerIdentity';
+import { writePlayersCatalogBundle } from '../../lib/catalogBundles';
 import { DEFAULT_FOOTBALL_SCORING, type Player, type Position } from '../../types';
 import {
   canApplyEstimatedPrice,
@@ -122,11 +123,11 @@ export function AdminPlayers({ playersList, setPlayersList, setNotice }: AdminPl
         committedIds.push(...chunk.map((player) => player.id));
       }
       const committed = new Set(committedIds);
-      setPlayersList(
-        playersList.map((player) =>
-          committed.has(player.id) ? applyEstimateLocally(player) : player,
-        ),
+      const updatedPlayers = playersList.map((player) =>
+        committed.has(player.id) ? applyEstimateLocally(player) : player,
       );
+      setPlayersList(updatedPlayers);
+      if (db) await writePlayersCatalogBundle(db, updatedPlayers).catch(() => undefined);
       setNotice(
         `Applied estimated prices to ${committedIds.length} players. Manual prices were preserved; players remain inactive until you activate them.`,
       );
@@ -229,11 +230,11 @@ export function AdminPlayers({ playersList, setPlayersList, setNotice }: AdminPl
           { merge: true },
         );
       }
-      setPlayersList(
-        editing
-          ? playersList.map((existing) => (existing.id === editing.id ? player : existing))
-          : [player, ...playersList],
-      );
+      const updatedPlayers = editing
+        ? playersList.map((existing) => (existing.id === editing.id ? player : existing))
+        : [player, ...playersList];
+      setPlayersList(updatedPlayers);
+      if (db) await writePlayersCatalogBundle(db, updatedPlayers).catch(() => undefined);
       setNotice(`${player.name} saved to the player pool.`);
       setEditing(null);
       setCreating(false);
@@ -262,9 +263,11 @@ export function AdminPlayers({ playersList, setPlayersList, setNotice }: AdminPl
     const active = !player.active;
     try {
       await updateDoc(doc(db, 'players', player.id), { active, updatedAt: serverTimestamp() });
-      setPlayersList(
-        playersList.map((item) => (item.id === player.id ? { ...item, active } : item)),
+      const updatedPlayers = playersList.map((item) =>
+        item.id === player.id ? { ...item, active } : item,
       );
+      setPlayersList(updatedPlayers);
+      await writePlayersCatalogBundle(db, updatedPlayers).catch(() => undefined);
       setNotice(`${player.name} ${active ? 'added to' : 'removed from'} the active player pool.`);
     } catch (error) {
       setNotice(

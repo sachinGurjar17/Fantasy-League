@@ -51,6 +51,8 @@ import {
 import { confirmTransferBatch, saveSquadOrLineup } from '../lib/transferService';
 import { samePlayerIdentity } from '../lib/playerIdentity';
 import { selectUpcomingMatchday } from '../lib/gameweeks';
+import { loadPublishedMatchdayScores } from '../lib/catalogBundles';
+import { invalidateCachePrefix } from '../lib/clientCache';
 
 const positionFilters = ['ALL', 'GK', 'DEF', 'MID', 'FWD'] as const;
 type PositionFilter = (typeof positionFilters)[number];
@@ -133,6 +135,15 @@ export function SquadBuilder() {
   const [currentGwPointsByPlayer, setCurrentGwPointsByPlayer] = useState<Record<string, number> | undefined>(undefined);
   const [currentGwTotalPoints, setCurrentGwTotalPoints] = useState<number | null>(null);
   const [currentGwDeduction, setCurrentGwDeduction] = useState(0);
+  const [currentGwScoreTarget, setCurrentGwScoreTarget] = useState<{
+    id: string;
+    status: string;
+    versionTag: string;
+    rulesSnapshot: unknown;
+    seasonConfig: Record<string, unknown>;
+    effectiveSquad: Squad;
+    loaded: boolean;
+  } | null>(null);
 
   const [transferState, setTransferState] = useState<ManagerTransferState | null>(null);
   const [gwSummary, setGwSummary] = useState<GameweekTransferSummary | null>(null);
@@ -302,56 +313,18 @@ export function SquadBuilder() {
             }
             const effectiveCurrentSquad = resolvedSnapshot ?? loadedSavedSquad;
             setCurrentGwSquad(effectiveCurrentSquad);
-
-            if (currentCandidate.status === 'published') {
-              const [scoresSnap, transferSnap] = await Promise.all([
-                getDocs(collection(firestore, 'matchdays', currentCandidate.id, 'scores')),
-                getDoc(doc(firestore, 'matchdays', currentCandidate.id, 'transfers', user.uid)),
-              ]);
-              if (!active) return;
-              const ptsMap: Record<string, number> = {};
-              const playedMap: Record<string, boolean> = {};
-              const posMap: Record<string, Position> = {};
-              scoresSnap.docs.forEach((d) => {
-                const v = d.data();
-                if (typeof v.points === 'number' && typeof v.played === 'boolean') {
-                  ptsMap[d.id] = v.points;
-                  playedMap[d.id] = v.played;
-                  if (v.positionAtGameweek) posMap[d.id] = v.positionAtGameweek as Position;
-                }
-              });
-              const gwRules = snapshotRules(
-                cData.rulesSnapshot,
-                normalizeSeasonRules(config),
-              );
-              const canUsePos = effectiveCurrentSquad.playerIds.every((id) => posMap[id]);
-              const scored = scoreSquad(
-                effectiveCurrentSquad,
-                ptsMap,
-                playedMap,
-                gwRules.captainMultiplier,
-                gwRules.viceCaptainMultiplier,
-                canUsePos ? posMap : undefined,
-                gwRules.automaticSubstitutions,
-              );
-              const deduction = transferSnap.exists()
-                ? Number(transferSnap.data().pointsDeduction ?? 0)
-                : 0;
-              setCurrentGwPointsByPlayer(ptsMap);
-              setCurrentGwDeduction(deduction);
-              setCurrentGwTotalPoints(scored.totalPoints - deduction);
-            } else {
-              setCurrentGwPointsByPlayer(undefined);
-              setCurrentGwTotalPoints(null);
-              const transferSnap = await getDoc(
-                doc(firestore, 'matchdays', currentCandidate.id, 'transfers', user.uid),
-              );
-              if (active) {
-                setCurrentGwDeduction(
-                  transferSnap.exists() ? Number(transferSnap.data().pointsDeduction ?? 0) : 0,
-                );
-              }
-            }
+            const versionTag = String(
+              cData.lastPublishedAt?.toMillis?.() ?? cData.publishedAt?.toMillis?.() ?? '0',
+            );
+            setCurrentGwScoreTarget({
+              id: currentCandidate.id,
+              status: currentCandidate.status,
+              versionTag,
+              rulesSnapshot: cData.rulesSnapshot,
+              seasonConfig: config,
+              effectiveSquad: effectiveCurrentSquad,
+              loaded: false,
+            });
           } else if (loadedSavedSquad) {
             setCurrentGwName(
               selectedMatchday
@@ -375,6 +348,81 @@ export function SquadBuilder() {
       active = false;
     };
   }, [loadTransferData]);
+
+  useEffect(() => {
+    if (!db || mode !== 'current' || !currentGwScoreTarget || currentGwScoreTarget.loaded) return;
+    const user = auth?.currentUser;
+    if (!user) return;
+    const firestore = db;
+    let active = true;
+
+    async function loadCurrentGwDetails() {
+      if (!currentGwScoreTarget || !user) return;
+      try {
+        if (currentGwScoreTarget.status === 'published') {
+          const [scoresById, transferSnap] = await Promise.all([
+            loadPublishedMatchdayScores(
+              firestore,
+              currentGwScoreTarget.id,
+              currentGwScoreTarget.versionTag,
+            ),
+            getDoc(doc(firestore, 'matchdays', currentGwScoreTarget.id, 'transfers', user.uid)),
+          ]);
+          if (!active) return;
+          const ptsMap: Record<string, number> = {};
+          const playedMap: Record<string, boolean> = {};
+          const posMap: Record<string, Position> = {};
+          for (const [id, entry] of Object.entries(scoresById)) {
+            ptsMap[id] = entry.points;
+            playedMap[id] = entry.played;
+            if (entry.position) posMap[id] = entry.position;
+          }
+          const gwRules = snapshotRules(
+            currentGwScoreTarget.rulesSnapshot,
+            normalizeSeasonRules(currentGwScoreTarget.seasonConfig),
+          );
+          const eff = currentGwScoreTarget.effectiveSquad;
+          const canUsePos = eff.playerIds.every((id) => posMap[id]);
+          const scored = scoreSquad(
+            eff,
+            ptsMap,
+            playedMap,
+            gwRules.captainMultiplier,
+            gwRules.viceCaptainMultiplier,
+            canUsePos ? posMap : undefined,
+            gwRules.automaticSubstitutions,
+          );
+          const deduction = transferSnap.exists()
+            ? Number(transferSnap.data().pointsDeduction ?? 0)
+            : 0;
+          setCurrentGwPointsByPlayer(ptsMap);
+          setCurrentGwDeduction(deduction);
+          setCurrentGwTotalPoints(scored.totalPoints - deduction);
+        } else {
+          setCurrentGwPointsByPlayer(undefined);
+          setCurrentGwTotalPoints(null);
+          const transferSnap = await getDoc(
+            doc(firestore, 'matchdays', currentGwScoreTarget.id, 'transfers', user.uid),
+          );
+          if (active) {
+            setCurrentGwDeduction(
+              transferSnap.exists() ? Number(transferSnap.data().pointsDeduction ?? 0) : 0,
+            );
+          }
+        }
+        if (active) {
+          setCurrentGwScoreTarget((prev) => (prev ? { ...prev, loaded: true } : prev));
+        }
+      } catch (err) {
+        console.error('Could not load current gameweek scores', err);
+      }
+    }
+
+    void loadCurrentGwDetails();
+    return () => {
+      active = false;
+    };
+  }, [currentGwScoreTarget, mode]);
 
   const playersById = useMemo(
     () => new Map(squadPlayers.map((player) => [player.id, player])),
@@ -908,6 +956,7 @@ export function SquadBuilder() {
       setSavedSquad(updatedSquad);
       setSquad(updatedSquad);
       setHasSavedSquad(true);
+      invalidateCachePrefix('league:');
       await loadTransferData(auth.currentUser.uid, matchdayId);
       setMessage(
         result.isInitialCreation
@@ -971,6 +1020,7 @@ export function SquadBuilder() {
       setActiveTransferOutId('');
       setConfirmModalOpen(false);
       setSubmissionId('');
+      invalidateCachePrefix('league:');
       await loadTransferData(auth.currentUser.uid, matchdayId);
       setMessage(
         result.summary.batchPointsDeduction > 0

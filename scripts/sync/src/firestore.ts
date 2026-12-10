@@ -413,6 +413,58 @@ export async function applyImportPlan(db: Firestore, plan: ImportPlan): Promise<
   }
 
   const committed = await commitOperations(db, operations, summary.failures);
+  if (plan.scope === 'catalog') {
+    const [activePlayersSnap, publicFixturesSnap] = await Promise.all([
+      db.collection(PLAYERS).where('active', '==', true).get(),
+      db.collection('publicFixtures').get(),
+    ]);
+    const playerItems = activePlayersSnap.docs.map((d) => {
+      const v = d.data();
+      const goalApi = v.goalApi && typeof v.goalApi === 'object' ? (v.goalApi as Record<string, unknown>) : {};
+      const imageUrl = getString(v.imageUrl) || getString(goalApi.imageUrl);
+      return withoutUndefined({
+        id: d.id,
+        name: getString(v.name),
+        club: getString(v.club),
+        position: getString(v.position),
+        price: typeof v.price === 'number' ? v.price : Number(v.price ?? 0),
+        active: true,
+        imageUrl: imageUrl || undefined,
+        goalApiId: getString(v.goalApiId) || getString(goalApi.id) || undefined,
+        apiFootballId: getString(v.apiFootballId) || undefined,
+      });
+    });
+    const fixtureItems = publicFixturesSnap.docs.map((d) => {
+      const v = d.data();
+      return withoutUndefined({
+        id: d.id,
+        date: getString(v.date) || undefined,
+        status: getString(v.status) || undefined,
+        round: getString(v.round) || undefined,
+        season: getString(v.season) || undefined,
+        fantasyMatchdayId: getString(v.fantasyMatchdayId) || undefined,
+        gameweekNumber: typeof v.gameweekNumber === 'number' ? v.gameweekNumber : undefined,
+        homeTeamName: getString(v.homeTeamName) || undefined,
+        awayTeamName: getString(v.awayTeamName) || undefined,
+        homeBadge: getString(v.homeBadge) || undefined,
+        awayBadge: getString(v.awayBadge) || undefined,
+        homeGoals: typeof v.homeGoals === 'number' ? v.homeGoals : undefined,
+        awayGoals: typeof v.awayGoals === 'number' ? v.awayGoals : undefined,
+      });
+    });
+    await Promise.all([
+      db.doc('publicCatalog/players').set({
+        items: playerItems,
+        count: playerItems.length,
+        updatedAt: FieldValue.serverTimestamp(),
+      }),
+      db.doc('publicCatalog/fixtures').set({
+        items: fixtureItems,
+        count: fixtureItems.length,
+        updatedAt: FieldValue.serverTimestamp(),
+      }),
+    ]);
+  }
   summary.failures.push(
     ...plan.failures.map((failure) => `${failure.operation}: ${failure.message}`),
   );

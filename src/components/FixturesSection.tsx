@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react';
-import { collection, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
+import { loadPublicFixturesCatalog } from '../lib/catalogBundles';
 import { buildGameweeks, isCompletedFixture, type Gameweek } from '../lib/gameweeks';
 
 type Fixture = {
@@ -63,11 +63,8 @@ export function FixturesSection({ className = '' }: { className?: string }) {
   useEffect(() => {
     if (!db) return;
     let mounted = true;
-    getDocs(collection(db, 'publicFixtures'))
-      .then((snapshot) => {
-        const fixtures = snapshot.docs
-          .map((fixture) => ({ id: fixture.id, ...fixture.data() }) as Fixture)
-          .filter((fixture) => Boolean(fixture.date && Number.isFinite(Date.parse(fixture.date))));
+    loadPublicFixturesCatalog(db)
+      .then((fixtures) => {
         const latestSeason = [...new Set(fixtures.map((fixture) => fixture.season).filter(Boolean))]
           .sort(
             (left, right) =>

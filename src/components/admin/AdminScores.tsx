@@ -19,6 +19,12 @@ import { selectAdminScoringMatchday } from '../../lib/gameweeks';
 import { FixtureStatsPanel, type GameweekMatchProgress } from './FixtureStatsPanel';
 import { normalizeFootballScoring, normalizeSeasonRules } from '../../lib/seasonConfig';
 import {
+  clearPublishedScoresSummaryBundle,
+  rebuildAllCatalogBundlesAdmin,
+  writePublishedScoresSummaryBundle,
+  type CompactPublishedScore,
+} from '../../lib/catalogBundles';
+import {
   grantGameweekFreeTransfersAdmin,
   syncGameweekSquadSnapshotsAdmin,
   updateMatchdayDeadlineAdmin,
@@ -71,6 +77,7 @@ export function AdminScores({
   const [savingDeadline, setSavingDeadline] = useState(false);
   const [excludedManagersCount, setExcludedManagersCount] = useState(0);
   const [syncingManagers, setSyncingManagers] = useState(false);
+  const [rebuildingBundles, setRebuildingBundles] = useState(false);
   const activePlayers = useMemo(
     () => playersList.filter((player) => player.active),
     [playersList],
@@ -361,6 +368,18 @@ export function AdminScores({
         await batch.commit();
       }
 
+      const summaryScores: Record<string, CompactPublishedScore> = {};
+      draftDocs.forEach((d) => {
+        const s = d.data();
+        summaryScores[d.id] = {
+          points: s.points,
+          played: s.played,
+          ...(s.positionAtGameweek ? { position: s.positionAtGameweek } : {}),
+          ...(s.breakdown ? { breakdown: s.breakdown } : {}),
+        };
+      });
+      await writePublishedScoresSummaryBundle(firestore, md, summaryScores);
+
       await syncGameweekSquadSnapshotsAdmin({
         db: firestore,
         actorUid: adminUid,
@@ -426,6 +445,7 @@ export function AdminScores({
         createdAt: serverTimestamp(),
       });
       await batch.commit();
+      await clearPublishedScoresSummaryBundle(db, md);
       setMatchdays(matchdays.map((m) => (m.id === md ? { ...m, status: 'draft' } : m)));
       setNotice(`${active?.name} unpublished. You can now import corrected match stats and republish.`);
     } catch (e) {
@@ -452,6 +472,30 @@ export function AdminScores({
             </p>
           </div>
           <div className="score-header-actions">
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={rebuildingBundles}
+              title="Pack active players, fixtures, and published gameweek scores into single-document bundles to cut Firestore reads"
+              onClick={async () => {
+                if (!db) return;
+                setRebuildingBundles(true);
+                try {
+                  const res = await rebuildAllCatalogBundlesAdmin(db, playersList);
+                  setNotice(
+                    `Synced 1-doc fast cache bundles (${res.playersCount} players, ${res.fixturesCount} fixtures, ${res.publishedGameweeks} published GW score summary).`,
+                  );
+                } catch (err) {
+                  setNotice(
+                    err instanceof Error ? err.message : 'Could not rebuild 1-doc cache bundles.',
+                  );
+                } finally {
+                  setRebuildingBundles(false);
+                }
+              }}
+            >
+              {rebuildingBundles ? 'Syncing caches…' : 'Sync 1-doc caches'}
+            </button>
             {active?.status === 'published' ? (
               <button className="button secondary small" onClick={unpublish}>
                 Unpublish for edits
@@ -737,6 +781,17 @@ export function AdminScores({
               }
               await batch.commit();
             }
+            const summaryScores: Record<string, CompactPublishedScore> = {};
+            for (const player of entriesToSave) {
+              const s = scores[player.id]!;
+              summaryScores[player.id] = {
+                points: s.points,
+                played: s.played,
+                position: s.position,
+                breakdown: s.breakdown,
+              };
+            }
+            await writePublishedScoresSummaryBundle(firestore, md, summaryScores);
           }
 
           setCalculatedScores(scores);
