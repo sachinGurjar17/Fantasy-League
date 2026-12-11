@@ -5,7 +5,7 @@ import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { type ManagerTransferState, type Player, type Squad } from '../types';
 import { PageTitle } from '../components/PageTitle';
-import { PlayerAvatar } from '../components/PlayerAvatar';
+import { ReadOnlySquadPitch } from '../components/squad/ReadOnlySquadPitch';
 import { usePlayerPool } from '../hooks/usePlayerPool';
 import { emptySquad, type Session } from '../app/model';
 import { MAX_FREE_TRANSFERS } from '../lib/transfers';
@@ -130,26 +130,7 @@ export function TeamPage({ session }: { session: Session }) {
             <h2>Saved squad</h2>
             <span className="pill">SAVED</span>
           </div>
-          <div className="team-roster">
-            {team.map((player) => (
-              <div className="team-player" key={player.id}>
-                <PlayerAvatar player={player} className="player-avatar" />
-                <span className="pos-badge">{player.position}</span>
-                <b>{player.name}</b>
-                <small>{player.club}</small>
-                <strong>
-                  {player.price.toFixed(1)} <i>CR</i>
-                </strong>
-                {player.id === squad.captainId && <em>C</em>}
-                {player.id === squad.viceCaptainId && <em className="vice">VC</em>}
-                <span
-                  className={'xi-tag ' + (!squad.startingXI.includes(player.id) ? 'bench' : '')}
-                >
-                  {squad.startingXI.includes(player.id) ? 'STARTING XI' : 'BENCH'}
-                </span>
-              </div>
-            ))}
-          </div>
+          <ReadOnlySquadPitch squad={squad} players={teamPlayers} showMetaStrip />
           {!playerDetailsComplete && (
             <div className="empty-data-state" role="status">
               Some player details are no longer available in the active player pool.

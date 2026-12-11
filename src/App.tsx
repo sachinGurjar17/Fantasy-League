@@ -12,7 +12,6 @@ import { SquadBuilder } from './pages/SquadPage';
 import { AuthPage } from './pages/AuthPage';
 import { TeamPage } from './pages/TeamPage';
 import { Leaderboard } from './pages/LeaderboardPage';
-import { Results } from './pages/ResultsPage';
 import { PublicTeam } from './pages/PublicTeamPage';
 import { RulesPage } from './pages/RulesPage';
 import { AdminPage } from './pages/AdminPage';
@@ -126,14 +125,7 @@ export default function App() {
             </SignedInOnly>
           }
         />
-        <Route
-          path="/results"
-          element={
-            <SignedInOnly session={session} loading={authLoading}>
-              <Results />
-            </SignedInOnly>
-          }
-        />
+        <Route path="/results" element={<Navigate to="/leaderboard" replace />} />
         <Route
           path="/team/:uid"
           element={

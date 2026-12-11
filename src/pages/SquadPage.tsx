@@ -36,6 +36,7 @@ import { scoreSquad, validateSquad } from '../lib/validation';
 import { snapshotRules, normalizeSeasonRules } from '../lib/seasonConfig';
 import { usePlayerPool } from '../hooks/usePlayerPool';
 import { PitchView } from '../components/squad/PitchView';
+import { ReadOnlySquadPitch } from '../components/squad/ReadOnlySquadPitch';
 import { PlayerAvatar } from '../components/PlayerAvatar';
 import { emptySquad } from '../app/model';
 import { FixturesSection } from '../components/FixturesSection';
@@ -60,6 +61,88 @@ import {
 } from '../lib/seasonCache';
 
 const SQUAD_USER_CACHE_TTL_MS = 5 * 60 * 1000;
+
+type DeadlineBannerInfo = {
+  state: 'open' | 'soon' | 'urgent' | 'closed' | 'unset';
+  kicker: string;
+  formattedDate: string;
+  countdownLabel: string;
+  countdownValue: string;
+};
+
+function formatShortDeadline(deadline: Date): string {
+  return deadline.toLocaleString('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
+
+function getDeadlineBannerInfo(
+  deadline: Date | null,
+  nowMs: number,
+  windowOpen: boolean,
+): DeadlineBannerInfo {
+  if (!deadline) {
+    return {
+      state: 'unset',
+      kicker: 'TRANSFER DEADLINE',
+      formattedDate: 'Schedule pending confirmation',
+      countdownLabel: 'STATUS',
+      countdownValue: windowOpen ? 'Open' : 'Locked',
+    };
+  }
+  const formattedDate = formatShortDeadline(deadline);
+  const remainingMs = deadline.getTime() - nowMs;
+  if (!windowOpen || remainingMs <= 0) {
+    return {
+      state: 'closed',
+      kicker: 'DEADLINE PASSED',
+      formattedDate,
+      countdownLabel: 'WINDOW',
+      countdownValue: 'Locked',
+    };
+  }
+  const totalMinutes = Math.max(1, Math.floor(remainingMs / 60_000));
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+  const countdownValue =
+    days > 0
+      ? `${days}d ${hours}h ${minutes}m`
+      : hours > 0
+        ? `${hours}h ${minutes}m`
+        : `${minutes}m left`;
+
+  if (remainingMs <= 3 * 3600_000) {
+    return {
+      state: 'urgent',
+      kicker: 'CLOSES SOON — LOCK TEAM NOW',
+      formattedDate,
+      countdownLabel: 'TIME LEFT',
+      countdownValue,
+    };
+  }
+  if (remainingMs <= 24 * 3600_000) {
+    return {
+      state: 'soon',
+      kicker: 'DEADLINE APPROACHING',
+      formattedDate,
+      countdownLabel: 'CLOSES IN',
+      countdownValue,
+    };
+  }
+  return {
+    state: 'open',
+    kicker: 'NEXT DEADLINE',
+    formattedDate,
+    countdownLabel: 'CLOSES IN',
+    countdownValue,
+  };
+}
 
 const positionFilters = ['ALL', 'GK', 'DEF', 'MID', 'FWD'] as const;
 type PositionFilter = (typeof positionFilters)[number];
@@ -522,6 +605,11 @@ export function SquadBuilder() {
   }, [hasSavedSquad, pendingPairs, savedSquad, squadPlayers, rules, matchdayStatus, matchdayDeadline, matchdayName]);
 
   const activeOutPlayer = activeTransferOutId ? playersById.get(activeTransferOutId) : undefined;
+
+  const deadlineDisplay = useMemo(
+    () => getDeadlineBannerInfo(matchdayDeadline, nowMs, windowOpen),
+    [matchdayDeadline, nowMs, windowOpen],
+  );
 
   const pendingInIds = useMemo(
     () => new Set(pendingPairs.map((pair) => pair.inPlayerId)),
@@ -1239,6 +1327,26 @@ export function SquadBuilder() {
         </div>
       )}
 
+      {windowOpen && matchdayId && (mode === 'lineup' || mode === 'transfers') && (
+        <div className={`deadline-banner is-${deadlineDisplay.state}`} role="status">
+          <div className="deadline-banner-left">
+            <span className="deadline-banner-icon" aria-hidden="true">
+              <Clock3 size={18} />
+            </span>
+            <div>
+              <div className="deadline-banner-kicker">
+                {matchdayName.toUpperCase()} · {deadlineDisplay.kicker}
+              </div>
+              <div className="deadline-banner-date">{deadlineDisplay.formattedDate}</div>
+            </div>
+          </div>
+          <div className="deadline-banner-countdown">
+            <span>{deadlineDisplay.countdownLabel}</span>
+            <strong>{deadlineDisplay.countdownValue}</strong>
+          </div>
+        </div>
+      )}
+
       {message && (
         <div
           className={`squad-feedback${
@@ -1272,50 +1380,11 @@ export function SquadBuilder() {
                 <Lock size={14} /> Read-only view
               </span>
             </div>
-            <PitchView
+            <ReadOnlySquadPitch
               squad={currentGwSquad ?? savedSquad}
               players={squadPlayers}
-              onSwitch={() => {}}
-              onAdd={() => {}}
-              readOnly
               pointsByPlayerId={currentGwPointsByPlayer}
             />
-            <section className="bench-panel">
-              <div className="bench-panel-heading">
-                <div>
-                  <span className="section-kicker">SUBSTITUTES</span>
-                  <h3>
-                    Bench <span>{(currentGwSquad ?? savedSquad).benchPlayerIds.length}/4</span>
-                  </h3>
-                </div>
-                <p>Substitutes auto-enter in order if a starter plays 0 minutes.</p>
-              </div>
-              <div className="bench-cards">
-                {(currentGwSquad ?? savedSquad).benchPlayerIds.map((id, index) => {
-                  const player = playersById.get(id);
-                  if (!player) return null;
-                  const pts = currentGwPointsByPlayer?.[id];
-                  return (
-                    <div className="bench-slot" key={id}>
-                      <div className="bench-player-card readonly">
-                        <span className="bench-order">{index + 1}</span>
-                        <span className={`position-badge ${player.position.toLowerCase()}`}>
-                          {player.position}
-                        </span>
-                        <PlayerAvatar player={player} className="bench-player-avatar" />
-                        <span className="bench-player-info">
-                          <strong>{player.name}</strong>
-                          <small>{player.club}</small>
-                        </span>
-                        <span className="bench-player-price">
-                          {pts !== undefined ? `${pts} pts` : `${player.price.toFixed(1)}`}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
           </section>
           <aside className="squad-side-column">
             <section className="squad-summary-card">
@@ -1559,10 +1628,8 @@ export function SquadBuilder() {
                 </h2>
               </div>
               <span className="deadline-chip">
-                <Clock3 size={15} />{' '}
-                {rules.deadline
-                  ? `Deadline ${new Date(rules.deadline).toLocaleString()}`
-                  : 'Deadline not set'}
+                <Clock3 size={14} />{' '}
+                {matchdayDeadline ? formatShortDeadline(matchdayDeadline) : 'Deadline not set'}
               </span>
             </div>
             <div className="formation-strip">

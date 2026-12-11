@@ -4,9 +4,12 @@ import { ArrowLeft, ArrowRight } from 'lucide-react';
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { PageTitle } from '../components/PageTitle';
-import { PlayerAvatar } from '../components/PlayerAvatar';
+import { ReadOnlySquadPitch } from '../components/squad/ReadOnlySquadPitch';
 import { usePlayerPool } from '../hooks/usePlayerPool';
+import { getCachedOrFetch } from '../lib/clientCache';
 import { type Player, type Squad } from '../types';
+
+const PUBLIC_TEAM_CACHE_TTL_MS = 5 * 60 * 1000;
 
 export function PublicTeam() {
   const { uid = '' } = useParams();
@@ -24,12 +27,23 @@ export function PublicTeam() {
     let active = true;
     async function loadSquad() {
       try {
-        const usernameSnapshot = await getDoc(doc(firestore, 'usernames', uid));
-        const ownerId = usernameSnapshot.exists() ? String(usernameSnapshot.data().uid ?? '') : uid;
-        const squadSnapshot = await getDoc(doc(firestore, 'squads', ownerId));
+        const loaded = await getCachedOrFetch(
+          `squad:public:${uid}`,
+          PUBLIC_TEAM_CACHE_TTL_MS,
+          async () => {
+            const usernameSnapshot = await getDoc(doc(firestore, 'usernames', uid));
+            const ownerId = usernameSnapshot.exists()
+              ? String(usernameSnapshot.data().uid ?? '')
+              : uid;
+            const squadSnapshot = await getDoc(doc(firestore, 'squads', ownerId));
+            return squadSnapshot.exists() && squadSnapshot.data().published === true
+              ? (squadSnapshot.data() as Squad & { username?: string })
+              : null;
+          },
+        );
         if (!active) return;
-        if (squadSnapshot.exists() && squadSnapshot.data().published === true) {
-          setSquad(squadSnapshot.data() as Squad & { username?: string });
+        if (loaded) {
+          setSquad(loaded);
         }
       } catch (loadError) {
         console.error('Could not load the public squad', loadError);
@@ -74,30 +88,26 @@ export function PublicTeam() {
         </div>
       ) : squad ? (
         <>
+          <div className="team-stats">
+            <div>
+              <span>SELECTED PLAYERS</span>
+              <b>{squad.playerIds.length}</b>
+            </div>
+            {team.length === squad.playerIds.length && (
+              <div>
+                <span>SQUAD VALUE</span>
+                <b>
+                  {team.reduce((total, player) => total + player.price, 0).toFixed(1)}{' '}
+                  <small>CR</small>
+                </b>
+              </div>
+            )}
+          </div>
           <div className="team-section-head">
             <h2>Saved squad</h2>
             <span className="pill">PUBLISHED</span>
           </div>
-          <div className="team-roster">
-            {team.map((player) => (
-              <div className="team-player" key={player.id}>
-                <PlayerAvatar player={player} className="player-avatar" />
-                <span className="pos-badge">{player.position}</span>
-                <b>{player.name}</b>
-                <small>{player.club}</small>
-                <strong>
-                  {player.price.toFixed(1)} <i>CR</i>
-                </strong>
-                {player.id === squad.captainId && <em>C</em>}
-                {player.id === squad.viceCaptainId && <em className="vice">VC</em>}
-                <span
-                  className={'xi-tag ' + (!squad.startingXI.includes(player.id) ? 'bench' : '')}
-                >
-                  {squad.startingXI.includes(player.id) ? 'STARTING XI' : 'BENCH'}
-                </span>
-              </div>
-            ))}
-          </div>
+          <ReadOnlySquadPitch squad={squad} players={players} showMetaStrip />
           {team.length < squad.playerIds.length && (
             <div className="empty-data-state" role="status">
               Some player profiles in this squad are no longer available in the active player pool.

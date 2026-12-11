@@ -31,9 +31,6 @@ export function AppShell({ session, children }: AppShellProps) {
             <NavLink to="/leaderboard" onClick={closeMenu}>
               Leaderboard
             </NavLink>
-            <NavLink to="/results" onClick={closeMenu}>
-              Results
-            </NavLink>
             <NavLink to="/rules" onClick={closeMenu}>
               How to play
             </NavLink>
