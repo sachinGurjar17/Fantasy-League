@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Check, Settings } from 'lucide-react';
-import { collection, doc, getDoc, getDocs, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../../firebase';
 import {
   DEFAULT_FOOTBALL_SCORING,
@@ -10,6 +10,11 @@ import {
   type Rules,
 } from '../../types';
 import { normalizeFootballScoring, normalizeSeasonRules } from '../../lib/seasonConfig';
+import {
+  invalidateSeasonCache,
+  loadAllMatchdaysCached,
+  loadSeasonConfigCached,
+} from '../../lib/seasonCache';
 
 export function SettingsPanel() {
   const [rules, setRules] = useState<Rules>(DEFAULT_RULES);
@@ -24,26 +29,25 @@ export function SettingsPanel() {
     if (!db) return;
     const firestore = db;
     Promise.all([
-      getDoc(doc(firestore, 'config', 'season')),
-      getDocs(collection(firestore, 'matchdays')),
+      loadSeasonConfigCached(firestore),
+      loadAllMatchdaysCached(firestore),
       getDoc(doc(firestore, 'config', 'footballScoring')),
     ])
-      .then(([configSnapshot, matchdaySnapshot, footballScoringSnapshot]) => {
-        if (configSnapshot.exists()) {
-          const config = configSnapshot.data();
+      .then(([config, cachedMatchdays, footballScoringSnapshot]) => {
+        if (Object.keys(config).length > 0) {
           setRules(normalizeSeasonRules(config));
           setSeasonName(String(config.seasonName ?? 'ISL Fantasy Season'));
           setCurrentMatchdayId(String(config.currentMatchdayId ?? ''));
         }
         setMatchdays(
-          matchdaySnapshot.docs.map((snapshot) => ({
+          cachedMatchdays.map((snapshot) => ({
             id: snapshot.id,
-            name: String(snapshot.data().name ?? snapshot.id),
+            name: snapshot.name,
           })),
         );
         if (footballScoringSnapshot.exists()) {
-          const config = footballScoringSnapshot.data();
-          setFootballScoring(normalizeFootballScoring(config));
+          const scoringConfig = footballScoringSnapshot.data();
+          setFootballScoring(normalizeFootballScoring(scoringConfig));
         }
       })
       .catch((error) =>
@@ -65,6 +69,7 @@ export function SettingsPanel() {
         { ...rules, rulesVersion: 2, automaticSubstitutions: true, seasonName, currentMatchdayId },
         { merge: true },
       );
+      invalidateSeasonCache();
       setStatus('Season settings saved. The squad picker will use the selected gameweek.');
     } catch (error) {
       setStatus(

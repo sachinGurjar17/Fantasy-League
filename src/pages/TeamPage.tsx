@@ -9,6 +9,9 @@ import { PlayerAvatar } from '../components/PlayerAvatar';
 import { usePlayerPool } from '../hooks/usePlayerPool';
 import { emptySquad, type Session } from '../app/model';
 import { MAX_FREE_TRANSFERS } from '../lib/transfers';
+import { getCachedOrFetch } from '../lib/clientCache';
+
+const TEAM_SUMMARY_TTL_MS = 5 * 60 * 1000;
 
 export function TeamPage({ session }: { session: Session }) {
   const { players: teamPlayers, loading: playersLoading, error: playersError } = usePlayerPool();
@@ -24,18 +27,26 @@ export function TeamPage({ session }: { session: Session }) {
       return;
     }
     let active = true;
-    Promise.all([
-      getDoc(doc(db, 'squads', session.user.uid)),
-      getDoc(doc(db, 'managerTransferStates', session.user.uid)),
-    ])
-      .then(([snapshot, transferSnap]) => {
+    const firestore = db;
+    const uid = session.user.uid;
+    getCachedOrFetch(`squad:user:${uid}:team-summary`, TEAM_SUMMARY_TTL_MS, async () => {
+      const [snapshot, transferSnap] = await Promise.all([
+        getDoc(doc(firestore, 'squads', uid)),
+        getDoc(doc(firestore, 'managerTransferStates', uid)),
+      ]);
+      return {
+        squad: snapshot.exists() ? (snapshot.data() as Squad) : null,
+        transferState: transferSnap.exists() ? (transferSnap.data() as ManagerTransferState) : null,
+      };
+    })
+      .then(({ squad: loadedSquad, transferState: loadedTransferState }) => {
         if (!active) return;
-        if (snapshot.exists()) {
-          setSquad(snapshot.data() as Squad);
+        if (loadedSquad) {
+          setSquad(loadedSquad);
           setHasSavedSquad(true);
         }
-        if (transferSnap.exists()) {
-          setTransferState(transferSnap.data() as ManagerTransferState);
+        if (loadedTransferState) {
+          setTransferState(loadedTransferState);
         }
       })
       .catch((loadError) => {

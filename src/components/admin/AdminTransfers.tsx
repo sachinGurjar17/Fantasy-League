@@ -19,6 +19,7 @@ import type {
 } from '../../types';
 import { MAX_FREE_TRANSFERS } from '../../lib/transfers';
 import { selectUpcomingMatchday } from '../../lib/gameweeks';
+import { invalidateSeasonCache } from '../../lib/seasonCache';
 import {
   adminCorrectManagerTransfers,
   adminReverseTransferRecord,
@@ -202,6 +203,7 @@ export function AdminTransfers({
           m.id === initTargetMatchdayId ? { ...m, freeTransfersGranted: true } : m,
         ),
       );
+      invalidateSeasonCache();
       setNotice(
         `Initialized transfers for ${result.initializedCount} existing manager(s) (${result.backfilledSnapshots} squad snapshots preserved).`,
       );
@@ -228,6 +230,7 @@ export function AdminTransfers({
           m.id === rolloverTargetMatchdayId ? { ...m, freeTransfersGranted: true } : m,
         ),
       );
+      invalidateSeasonCache();
       setNotice(
         result.alreadyGranted
           ? 'Free transfers were already granted for that gameweek. No duplicate grant was issued.'
@@ -262,6 +265,7 @@ export function AdminTransfers({
         newTransfersMade: adjustTransfersMade,
         reason: adjustReason,
       });
+      invalidateSeasonCache();
       setNotice(
         `Updated ${adjustTarget.username}: ${updated.remainingFreeTransfers} FT remaining, −${updated.pointsDeduction} pts deduction.`,
       );
@@ -285,6 +289,7 @@ export function AdminTransfers({
         restoreSquadPlayer: reverseRestorePlayer,
         reason: reverseReason,
       });
+      invalidateSeasonCache();
       setNotice(
         `Reversed transfer #${reverseTarget.transferNumberInGameweek} for ${reverseTarget.username} with audit log.`,
       );

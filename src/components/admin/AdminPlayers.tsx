@@ -13,6 +13,7 @@ import { db } from '../../firebase';
 import { PlayerAvatar } from '../PlayerAvatar';
 import { samePlayerIdentity } from '../../lib/playerIdentity';
 import { writePlayersCatalogBundle } from '../../lib/catalogBundles';
+import { invalidateCachePrefix } from '../../lib/clientCache';
 import { DEFAULT_FOOTBALL_SCORING, type Player, type Position } from '../../types';
 import {
   canApplyEstimatedPrice,
@@ -79,6 +80,7 @@ export function AdminPlayers({ playersList, setPlayersList, setNotice }: AdminPl
         updatedAt: serverTimestamp(),
       });
       setPlayersList(playersList.map((item) => (item.id === player.id ? nextPlayer : item)));
+      invalidateCachePrefix('admin:all-players');
       setNotice(
         `${player.name} estimated price set to ${nextPlayer.price.toFixed(1)} CR. The player remains ${player.active ? 'active' : 'inactive'}.`,
       );
@@ -127,6 +129,7 @@ export function AdminPlayers({ playersList, setPlayersList, setNotice }: AdminPl
         committed.has(player.id) ? applyEstimateLocally(player) : player,
       );
       setPlayersList(updatedPlayers);
+      invalidateCachePrefix('admin:all-players');
       if (db) await writePlayersCatalogBundle(db, updatedPlayers).catch(() => undefined);
       setNotice(
         `Applied estimated prices to ${committedIds.length} players. Manual prices were preserved; players remain inactive until you activate them.`,
@@ -234,6 +237,7 @@ export function AdminPlayers({ playersList, setPlayersList, setNotice }: AdminPl
         ? playersList.map((existing) => (existing.id === editing.id ? player : existing))
         : [player, ...playersList];
       setPlayersList(updatedPlayers);
+      invalidateCachePrefix('admin:all-players');
       if (db) await writePlayersCatalogBundle(db, updatedPlayers).catch(() => undefined);
       setNotice(`${player.name} saved to the player pool.`);
       setEditing(null);
@@ -267,6 +271,7 @@ export function AdminPlayers({ playersList, setPlayersList, setNotice }: AdminPl
         item.id === player.id ? { ...item, active } : item,
       );
       setPlayersList(updatedPlayers);
+      invalidateCachePrefix('admin:all-players');
       await writePlayersCatalogBundle(db, updatedPlayers).catch(() => undefined);
       setNotice(`${player.name} ${active ? 'added to' : 'removed from'} the active player pool.`);
     } catch (error) {

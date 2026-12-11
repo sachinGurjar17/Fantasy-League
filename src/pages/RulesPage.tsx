@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { CircleHelp } from 'lucide-react';
-import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { DEFAULT_RULES, type Position, type Rules } from '../types';
 import { normalizeSeasonRules } from '../lib/seasonConfig';
 import { PageTitle } from '../components/PageTitle';
+import { loadSeasonConfigCached } from '../lib/seasonCache';
 
 const positionLabels: Record<Position, string> = {
   GK: 'goalkeepers',
@@ -22,11 +22,10 @@ export function RulesPage() {
   useEffect(() => {
     if (!db) return;
     let active = true;
-    getDoc(doc(db, 'config', 'season'))
-      .then((snapshot) => {
+    loadSeasonConfigCached(db)
+      .then((config) => {
         if (!active) return;
-        if (snapshot.exists()) {
-          const config = snapshot.data();
+        if (Object.keys(config).length > 0) {
           setRules(normalizeSeasonRules(config));
           setConfigured(true);
         }

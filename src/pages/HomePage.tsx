@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, ChevronRight } from 'lucide-react';
-import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { DEFAULT_RULES } from '../types';
 import { Session } from '../app/model';
 import { FixturesSection } from '../components/FixturesSection';
+import { loadSeasonConfigCached } from '../lib/seasonCache';
 
 export function Home({ session }: { session: Session }) {
   const [maxPlayersPerClub, setMaxPlayersPerClub] = useState<number | null>(
@@ -14,9 +14,9 @@ export function Home({ session }: { session: Session }) {
 
   useEffect(() => {
     if (!db) return;
-    getDoc(doc(db, 'config', 'season'))
-      .then((snapshot) => {
-        const value = snapshot.data()?.maxPlayersPerClub;
+    loadSeasonConfigCached(db)
+      .then((config) => {
+        const value = config.maxPlayersPerClub;
         setMaxPlayersPerClub(
           typeof value === 'number' && value > 0 ? value : DEFAULT_RULES.maxPlayersPerClub,
         );

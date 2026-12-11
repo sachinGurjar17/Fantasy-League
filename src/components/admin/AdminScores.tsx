@@ -18,10 +18,12 @@ import { FixtureStatsPanel, type GameweekMatchProgress } from './FixtureStatsPan
 import { normalizeFootballScoring, normalizeSeasonRules } from '../../lib/seasonConfig';
 import {
   clearPublishedScoresSummaryBundle,
+  loadPublishedMatchdayScores,
   rebuildAllCatalogBundlesAdmin,
   writePublishedScoresSummaryBundle,
   type CompactPublishedScore,
 } from '../../lib/catalogBundles';
+import { invalidateSeasonCache } from '../../lib/seasonCache';
 import {
   grantGameweekFreeTransfersAdmin,
   syncGameweekSquadSnapshotsAdmin,
@@ -37,11 +39,21 @@ function toLocalDateTimeInput(iso?: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function formatBreakdownEntries(score?: GameweekPlayerScore): string {
-  if (!score) return 'Calculated from match CSV';
+type CalculatedScoreDisplay = {
+  points: number;
+  played: boolean;
+  position?: GameweekPlayerScore['position'];
+  breakdown?: Partial<GameweekPlayerScore['breakdown']>;
+};
+
+function formatBreakdownEntries(score?: CalculatedScoreDisplay): string {
+  if (!score || !score.breakdown) return 'Calculated from match CSV';
   const parts = Object.entries(score.breakdown)
-    .filter(([key, points]) => key !== 'total' && key !== 'defensiveActions' && points !== 0)
-    .map(([key, points]) => `${key} ${points > 0 ? '+' : ''}${points}`);
+    .filter(
+      ([key, points]) =>
+        key !== 'total' && key !== 'defensiveActions' && typeof points === 'number' && points !== 0,
+    )
+    .map(([key, points]) => `${key} ${Number(points) > 0 ? '+' : ''}${points}`);
   return parts.length ? parts.join(' · ') : score.played ? 'Played (0 net events)' : 'Did not play';
 }
 
@@ -64,7 +76,9 @@ export function AdminScores({
   const [draftScores, setDraftScores] = useState<
     Record<string, { points: number; played: boolean }>
   >({});
-  const [calculatedScores, setCalculatedScores] = useState<Record<string, GameweekPlayerScore>>({});
+  const [calculatedScores, setCalculatedScores] = useState<
+    Record<string, CalculatedScoreDisplay>
+  >({});
   const [matchProgress, setMatchProgress] = useState<GameweekMatchProgress>({
     importedMatches: 0,
     totalMatches: 0,
@@ -104,10 +118,41 @@ export function AdminScores({
       return;
     }
     const firestore = db;
-    const collectionName = active?.status === 'published' ? 'matchdays' : 'scoreDrafts';
-    getDocs(collection(firestore, collectionName, md, 'scores')).then((snap) => {
+    let cancelled = false;
+    if (active?.status === 'published') {
+      loadPublishedMatchdayScores(firestore, md, active.published)
+        .then((scoresById) => {
+          if (cancelled) return;
+          const nextDrafts: Record<string, { points: number; played: boolean }> = {};
+          const nextCalculated: Record<string, CalculatedScoreDisplay> = {};
+          for (const [playerId, s] of Object.entries(scoresById)) {
+            nextDrafts[playerId] = { points: s.points, played: s.played };
+            if (s.breakdown || s.position) {
+              nextCalculated[playerId] = {
+                points: s.points,
+                played: s.played,
+                position: s.position,
+                breakdown: s.breakdown,
+              };
+            }
+          }
+          setDraftScores(nextDrafts);
+          setCalculatedScores(nextCalculated);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setDraftScores({});
+            setCalculatedScores({});
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+    getDocs(collection(firestore, 'scoreDrafts', md, 'scores')).then((snap) => {
+      if (cancelled) return;
       const nextDrafts: Record<string, { points: number; played: boolean }> = {};
-      const nextCalculated: Record<string, GameweekPlayerScore> = {};
+      const nextCalculated: Record<string, CalculatedScoreDisplay> = {};
       snap.docs.forEach((d) => {
         const v = d.data();
         if (typeof v.points === 'number' && typeof v.played === 'boolean') {
@@ -119,14 +164,16 @@ export function AdminScores({
             played: v.played === true,
             position: v.positionAtGameweek,
             breakdown: v.breakdown,
-            fixtureBreakdowns: v.fixtureBreakdowns,
-          } as GameweekPlayerScore;
+          };
         }
       });
       setDraftScores(nextDrafts);
       setCalculatedScores(nextCalculated);
     });
-  }, [md, active?.status]);
+    return () => {
+      cancelled = true;
+    };
+  }, [md, active?.status, active?.published]);
 
   useEffect(() => {
     setDeadlineInput(toLocalDateTimeInput(active?.deadlineIso));
@@ -163,6 +210,7 @@ export function AdminScores({
         reason,
       });
       const iso = nextDate.toISOString();
+      invalidateSeasonCache();
       setMatchdays(
         matchdays.map((m) => (m.id === active.id ? { ...m, deadlineIso: iso } : m)),
       );
@@ -204,6 +252,7 @@ export function AdminScores({
         targetMatchdayId,
         setAsCurrentMatchday: true,
       });
+      invalidateSeasonCache();
       setMatchdays(
         matchdays.map((m) =>
           m.id === targetMatchdayId ? { ...m, freeTransfersGranted: true } : m,
@@ -352,6 +401,7 @@ export function AdminScores({
         includeExcludedManagers: false,
       });
 
+      invalidateSeasonCache();
       setMatchdays(
         matchdays.map((m) =>
           m.id === md
@@ -410,6 +460,7 @@ export function AdminScores({
       });
       await batch.commit();
       await clearPublishedScoresSummaryBundle(db, md);
+      invalidateSeasonCache();
       setMatchdays(matchdays.map((m) => (m.id === md ? { ...m, status: 'draft' } : m)));
       setNotice(`${active?.name} unpublished. You can now import corrected match stats and republish.`);
     } catch (e) {
@@ -710,6 +761,7 @@ export function AdminScores({
               };
             }
             await writePublishedScoresSummaryBundle(firestore, md, summaryScores);
+            invalidateSeasonCache();
           }
 
           setCalculatedScores(scores);

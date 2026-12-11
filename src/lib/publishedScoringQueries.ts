@@ -1,4 +1,4 @@
-import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
+import { collection, getDocs, query, where } from 'firebase/firestore';
 import type { Firestore } from 'firebase/firestore';
 import type { MatchPointBreakdown, Position, Squad } from '../types';
 import { loadPublishedMatchdayScores } from './catalogBundles';
@@ -9,14 +9,9 @@ import {
   type SeasonRow,
 } from './fantasyScoring';
 import { normalizeSeasonRules, snapshotRules } from './seasonConfig';
+import { loadAllMatchdaysCached, loadSeasonConfigCached } from './seasonCache';
 
-const LEAGUE_VIEW_TTL_MS = 60 * 1000;
-
-function matchdayVersionTag(data: Record<string, unknown>): string {
-  const last = (data.lastPublishedAt as { toMillis?: () => number } | undefined)?.toMillis?.();
-  const pub = (data.publishedAt as { toMillis?: () => number } | undefined)?.toMillis?.();
-  return String(last ?? pub ?? '0');
-}
+const LEAGUE_VIEW_TTL_MS = 10 * 60 * 1000;
 
 export type PublishedPlayerScore = {
   playerId: string;
@@ -59,21 +54,14 @@ export async function fetchPublishedMatchdayPlayerScores(firestore: Firestore): 
   byPlayer: Record<string, PlayerAggregateStats>;
 }> {
   return getCachedOrFetch('league:players-scores', LEAGUE_VIEW_TTL_MS, async () => {
-    const matchdaySnap = await getDocs(
-      query(collection(firestore, 'matchdays'), where('status', '==', 'published')),
-    );
-    const sortedDocs = [...matchdaySnap.docs].sort(
-      (a, b) => Number(b.data().number ?? 0) - Number(a.data().number ?? 0),
-    );
+    const allMatchdays = await loadAllMatchdaysCached(firestore);
+    const sortedDocs = allMatchdays
+      .filter((md) => md.status === 'published')
+      .sort((a, b) => b.number - a.number);
 
     const matchdays = await Promise.all(
       sortedDocs.map(async (md) => {
-        const data = md.data();
-        const rawScores = await loadPublishedMatchdayScores(
-          firestore,
-          md.id,
-          matchdayVersionTag(data),
-        );
+        const rawScores = await loadPublishedMatchdayScores(firestore, md.id, md.versionTag);
         const scoresByPlayer: Record<string, PublishedPlayerScore> = {};
         for (const [playerId, s] of Object.entries(rawScores)) {
           scoresByPlayer[playerId] = {
@@ -87,13 +75,9 @@ export async function fetchPublishedMatchdayPlayerScores(firestore: Firestore): 
         }
         return {
           id: md.id,
-          number: Number(data.number ?? 0),
-          name: String(data.name ?? `Gameweek ${data.number ?? ''}`).trim(),
-          published:
-            data.publishedAt
-              ?.toDate?.()
-              .toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) ??
-            'Published',
+          number: md.number,
+          name: md.name || `Gameweek ${md.number}`,
+          published: md.publishedLabel !== '—' ? md.publishedLabel : 'Published',
           scoresByPlayer,
         };
       }),
@@ -131,28 +115,27 @@ export async function fetchLeagueScoringSnapshot(firestore: Firestore): Promise<
   playerStatsById: Record<string, PlayerAggregateStats>;
 }> {
   return getCachedOrFetch('league:snapshot', LEAGUE_VIEW_TTL_MS, async () => {
-    const [squadSnap, matchdaySnap, configSnap] = await Promise.all([
+    const [squadSnap, allMatchdays, config] = await Promise.all([
       getDocs(query(collection(firestore, 'squads'), where('published', '==', true))),
-      getDocs(query(collection(firestore, 'matchdays'), where('status', '==', 'published'))),
-      getDoc(doc(firestore, 'config', 'season')),
+      loadAllMatchdaysCached(firestore),
+      loadSeasonConfigCached(firestore),
     ]);
 
-    const sortedMatchdays = [...matchdaySnap.docs].sort(
-      (a, b) => Number(b.data().number ?? 0) - Number(a.data().number ?? 0),
-    );
-    const seasonRules = normalizeSeasonRules(configSnap.data() ?? {});
+    const sortedMatchdays = allMatchdays
+      .filter((md) => md.status === 'published')
+      .sort((a, b) => b.number - a.number);
+    const seasonRules = normalizeSeasonRules(config);
     const rulesByMatchday = Object.fromEntries(
-      sortedMatchdays.map((md) => [md.id, snapshotRules(md.data().rulesSnapshot, seasonRules)]),
+      sortedMatchdays.map((md) => [md.id, snapshotRules(md.rulesSnapshot, seasonRules)]),
     );
     const matchdayNumbers = Object.fromEntries(
-      sortedMatchdays.map((md) => [md.id, Number(md.data().number ?? 0)]),
+      sortedMatchdays.map((md) => [md.id, md.number]),
     );
 
     const matchdays: PublishedMatchdayData[] = await Promise.all(
       sortedMatchdays.map(async (md) => {
-        const data = md.data();
         const [rawScores, snapshots, transfers] = await Promise.all([
-          loadPublishedMatchdayScores(firestore, md.id, matchdayVersionTag(data)),
+          loadPublishedMatchdayScores(firestore, md.id, md.versionTag),
           getDocs(collection(firestore, 'matchdays', md.id, 'squads')),
           getDocs(collection(firestore, 'matchdays', md.id, 'transfers')),
         ]);
@@ -183,13 +166,9 @@ export async function fetchLeagueScoringSnapshot(firestore: Firestore): Promise<
         });
         return {
           id: md.id,
-          number: Number(data.number ?? 0),
-          name: String(data.name ?? `Gameweek ${data.number ?? ''}`).trim(),
-          published:
-            data.publishedAt
-              ?.toDate?.()
-              .toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) ??
-            'Published',
+          number: md.number,
+          name: md.name || `Gameweek ${md.number}`,
+          published: md.publishedLabel !== '—' ? md.publishedLabel : 'Published',
           scoresByPlayer,
           squadByUid,
           deductionByUid,

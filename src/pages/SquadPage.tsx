@@ -52,7 +52,14 @@ import { confirmTransferBatch, saveSquadOrLineup } from '../lib/transferService'
 import { samePlayerIdentity } from '../lib/playerIdentity';
 import { selectUpcomingMatchday } from '../lib/gameweeks';
 import { loadPublishedMatchdayScores } from '../lib/catalogBundles';
-import { invalidateCachePrefix } from '../lib/clientCache';
+import { getCachedOrFetch } from '../lib/clientCache';
+import {
+  invalidateSquadCache,
+  loadAllMatchdaysCached,
+  loadSeasonConfigCached,
+} from '../lib/seasonCache';
+
+const SQUAD_USER_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const positionFilters = ['ALL', 'GK', 'DEF', 'MID', 'FWD'] as const;
 type PositionFilter = (typeof positionFilters)[number];
@@ -165,34 +172,40 @@ export function SquadBuilder() {
     if (!db) return;
     const firestore = db;
     try {
-      const [stateSnap, summarySnap, historySnap] = await Promise.all([
-        getDoc(doc(firestore, 'managerTransferStates', uid)),
-        activeMdId
-          ? getDoc(doc(firestore, 'matchdays', activeMdId, 'transfers', uid))
-          : Promise.resolve(null),
-        getDocs(query(collection(firestore, 'transferHistory'), where('uid', '==', uid))),
-      ]);
-      if (stateSnap.exists()) {
-        setTransferState(stateSnap.data() as ManagerTransferState);
-      } else {
-        setTransferState(null);
-      }
-      if (summarySnap && summarySnap.exists()) {
-        setGwSummary(summarySnap.data() as GameweekTransferSummary);
-      } else {
-        setGwSummary(null);
-      }
-      const records = historySnap.docs
-        .map((d) => {
-          const row = d.data();
+      const cached = await getCachedOrFetch(
+        `squad:user:${uid}:transfers:${activeMdId || 'none'}`,
+        SQUAD_USER_CACHE_TTL_MS,
+        async () => {
+          const [stateSnap, summarySnap, historySnap] = await Promise.all([
+            getDoc(doc(firestore, 'managerTransferStates', uid)),
+            activeMdId
+              ? getDoc(doc(firestore, 'matchdays', activeMdId, 'transfers', uid))
+              : Promise.resolve(null),
+            getDocs(query(collection(firestore, 'transferHistory'), where('uid', '==', uid))),
+          ]);
+          const records = historySnap.docs
+            .map((d) => {
+              const row = d.data();
+              return {
+                ...(row as Omit<TransferHistoryRecord, 'id' | 'confirmedAt'>),
+                id: d.id,
+                confirmedAt: parseFirestoreTime(row.confirmedAt),
+              };
+            })
+            .sort((a, b) => b.confirmedAt.localeCompare(a.confirmedAt));
           return {
-            ...(row as Omit<TransferHistoryRecord, 'id' | 'confirmedAt'>),
-            id: d.id,
-            confirmedAt: parseFirestoreTime(row.confirmedAt),
+            transferState: stateSnap.exists() ? (stateSnap.data() as ManagerTransferState) : null,
+            gwSummary:
+              summarySnap && summarySnap.exists()
+                ? (summarySnap.data() as GameweekTransferSummary)
+                : null,
+            records,
           };
-        })
-        .sort((a, b) => b.confirmedAt.localeCompare(a.confirmedAt));
-      setTransferHistory(records);
+        },
+      );
+      setTransferState(cached.transferState);
+      setGwSummary(cached.gwSummary);
+      setTransferHistory(cached.records);
     } catch (error) {
       console.error('Could not load transfer state', error);
     }
@@ -205,49 +218,41 @@ export function SquadBuilder() {
 
     async function loadSeasonAndUser() {
       try {
-        const [configSnapshot, matchdaySnapshot] = await Promise.all([
-          getDoc(doc(firestore, 'config', 'season')),
-          getDocs(collection(firestore, 'matchdays')),
+        const [config, cachedMatchdays] = await Promise.all([
+          loadSeasonConfigCached(firestore),
+          loadAllMatchdaysCached(firestore),
         ]);
         if (!active) return;
 
-        const config = configSnapshot.exists() ? configSnapshot.data() : {};
         setRules({ ...normalizeSeasonRules(config), deadline: '' });
 
-        const matchdays = matchdaySnapshot.docs;
         const configuredMatchdayId =
           typeof config.currentMatchdayId === 'string' && config.currentMatchdayId
             ? config.currentMatchdayId
             : undefined;
-        const candidates = matchdays.map((item) => {
-          const data = item.data();
-          const deadlineDate: Date | null = data.deadline?.toDate ? data.deadline.toDate() : null;
-          const startAtDate: Date | null = data.startAt?.toDate ? data.startAt.toDate() : null;
-          const endAtDate: Date | null = data.endAt?.toDate ? data.endAt.toDate() : null;
-          return {
-            id: item.id,
-            number: Number(data.number ?? 0),
-            status: String(data.status ?? 'draft'),
-            deadlineMs: deadlineDate ? deadlineDate.getTime() : null,
-            startAtMs: startAtDate ? startAtDate.getTime() : null,
-            endAtMs: endAtDate ? endAtDate.getTime() : null,
-            autoGenerated: data.autoGenerated === true,
-            freeTransfersGranted: data.freeTransfersGranted === true,
-            doc: item,
-          };
-        });
+        const candidates = cachedMatchdays.map((item) => ({
+          id: item.id,
+          number: item.number,
+          status: item.status,
+          deadlineMs: item.deadlineMs,
+          startAtMs: item.startAtMs,
+          endAtMs: item.endAtMs,
+          autoGenerated: item.autoGenerated,
+          freeTransfersGranted: item.freeTransfersGranted,
+          doc: item,
+        }));
         const selectedCandidate = selectUpcomingMatchday(candidates, configuredMatchdayId);
         const selectedMatchday = selectedCandidate?.doc;
 
         let activeMdId = '';
         if (selectedMatchday) {
-          const value = selectedMatchday.data();
           activeMdId = selectedMatchday.id;
           setMatchdayId(selectedMatchday.id);
-          setMatchdayNumber(Number(value.number ?? 0));
-          setMatchdayName(String(value.name ?? selectedMatchday.id));
-          setMatchdayStatus(String(value.status ?? 'draft'));
-          const deadlineDate = value.deadline?.toDate ? value.deadline.toDate() : null;
+          setMatchdayNumber(selectedMatchday.number);
+          setMatchdayName(selectedMatchday.name);
+          setMatchdayStatus(selectedMatchday.status);
+          const deadlineDate =
+            selectedMatchday.deadlineMs !== null ? new Date(selectedMatchday.deadlineMs) : null;
           setMatchdayDeadline(deadlineDate);
           if (deadlineDate) {
             setRules((previous) => ({
@@ -263,24 +268,6 @@ export function SquadBuilder() {
 
         const user = auth?.currentUser;
         if (user) {
-          const [userSnap, squadSnap] = await Promise.all([
-            getDoc(doc(firestore, 'users', user.uid)),
-            getDoc(doc(firestore, 'squads', user.uid)),
-          ]);
-          if (!active) return;
-          if (userSnap.exists()) {
-            setSessionUsername(String(userSnap.data().username ?? ''));
-          }
-          let loadedSavedSquad: Squad | null = null;
-          if (squadSnap.exists()) {
-            const loaded = squadSnap.data() as Squad;
-            loadedSavedSquad = loaded;
-            setSavedSquad(loaded);
-            setSquad(loaded);
-            setHasSavedSquad(true);
-          }
-
-          // Load current/latest started or published gameweek squad snapshot (read-only view).
           const startedOrPublished = [...candidates]
             .filter(
               (c) =>
@@ -292,34 +279,64 @@ export function SquadBuilder() {
             startedOrPublished.find((c) => c.autoGenerated || c.status === 'published') ??
             startedOrPublished[0];
 
+          const workspace = await getCachedOrFetch(
+            `squad:user:${user.uid}:workspace:${activeMdId || 'none'}:${currentCandidate?.id || 'none'}`,
+            SQUAD_USER_CACHE_TTL_MS,
+            async () => {
+              const [userSnap, squadSnap] = await Promise.all([
+                getDoc(doc(firestore, 'users', user.uid)),
+                getDoc(doc(firestore, 'squads', user.uid)),
+              ]);
+              const loadedSavedSquad = squadSnap.exists() ? (squadSnap.data() as Squad) : null;
+              let resolvedSnapshot: Squad | null = null;
+              if (currentCandidate && loadedSavedSquad) {
+                const minNumber =
+                  typeof loadedSavedSquad.initialMatchdayNumber === 'number'
+                    ? loadedSavedSquad.initialMatchdayNumber
+                    : 0;
+                const snapshotCandidates = startedOrPublished.filter(
+                  (c) => c.number <= currentCandidate.number && c.number >= minNumber,
+                );
+                for (const sc of snapshotCandidates) {
+                  const snap = await getDoc(
+                    doc(firestore, 'matchdays', sc.id, 'squads', user.uid),
+                  );
+                  if (snap.exists() && Array.isArray(snap.data().playerIds)) {
+                    resolvedSnapshot = snap.data() as Squad;
+                    break;
+                  }
+                }
+              }
+              return {
+                username: userSnap.exists() ? String(userSnap.data().username ?? '') : '',
+                loadedSavedSquad,
+                resolvedSnapshot,
+              };
+            },
+          );
+          if (!active) return;
+          if (workspace.username) {
+            setSessionUsername(workspace.username);
+          }
+          const loadedSavedSquad = workspace.loadedSavedSquad;
+          if (loadedSavedSquad) {
+            setSavedSquad(loadedSavedSquad);
+            setSquad(loadedSavedSquad);
+            setHasSavedSquad(true);
+          }
+
           if (currentCandidate && loadedSavedSquad) {
-            const cData = currentCandidate.doc.data();
-            setCurrentGwName(String(cData.name ?? currentCandidate.id));
+            const cData = currentCandidate.doc;
+            setCurrentGwName(cData.name || currentCandidate.id);
             setCurrentGwStatus(currentCandidate.status);
             setCurrentGwClosed(true);
 
-            const snapshotCandidates = startedOrPublished.filter(
-              (c) => c.number <= currentCandidate.number,
-            );
-            let resolvedSnapshot: Squad | null = null;
-            for (const sc of snapshotCandidates) {
-              const snap = await getDoc(
-                doc(firestore, 'matchdays', sc.id, 'squads', user.uid),
-              );
-              if (snap.exists() && Array.isArray(snap.data().playerIds)) {
-                resolvedSnapshot = snap.data() as Squad;
-                break;
-              }
-            }
-            const effectiveCurrentSquad = resolvedSnapshot ?? loadedSavedSquad;
+            const effectiveCurrentSquad = workspace.resolvedSnapshot ?? loadedSavedSquad;
             setCurrentGwSquad(effectiveCurrentSquad);
-            const versionTag = String(
-              cData.lastPublishedAt?.toMillis?.() ?? cData.publishedAt?.toMillis?.() ?? '0',
-            );
             setCurrentGwScoreTarget({
               id: currentCandidate.id,
               status: currentCandidate.status,
-              versionTag,
+              versionTag: cData.versionTag,
               rulesSnapshot: cData.rulesSnapshot,
               seasonConfig: config,
               effectiveSquad: effectiveCurrentSquad,
@@ -327,9 +344,7 @@ export function SquadBuilder() {
             });
           } else if (loadedSavedSquad) {
             setCurrentGwName(
-              selectedMatchday
-                ? String(selectedMatchday.data().name ?? selectedMatchday.id)
-                : 'Current squad',
+              selectedMatchday ? selectedMatchday.name : 'Current squad',
             );
             setCurrentGwStatus('draft');
             setCurrentGwClosed(false);
@@ -359,14 +374,25 @@ export function SquadBuilder() {
     async function loadCurrentGwDetails() {
       if (!currentGwScoreTarget || !user) return;
       try {
+        const readGwDeduction = () =>
+          getCachedOrFetch(
+            `squad:user:${user.uid}:gw-deduction:${currentGwScoreTarget.id}`,
+            SQUAD_USER_CACHE_TTL_MS,
+            async () => {
+              const transferSnap = await getDoc(
+                doc(firestore, 'matchdays', currentGwScoreTarget.id, 'transfers', user.uid),
+              );
+              return transferSnap.exists() ? Number(transferSnap.data().pointsDeduction ?? 0) : 0;
+            },
+          );
         if (currentGwScoreTarget.status === 'published') {
-          const [scoresById, transferSnap] = await Promise.all([
+          const [scoresById, deduction] = await Promise.all([
             loadPublishedMatchdayScores(
               firestore,
               currentGwScoreTarget.id,
               currentGwScoreTarget.versionTag,
             ),
-            getDoc(doc(firestore, 'matchdays', currentGwScoreTarget.id, 'transfers', user.uid)),
+            readGwDeduction(),
           ]);
           if (!active) return;
           const ptsMap: Record<string, number> = {};
@@ -392,22 +418,15 @@ export function SquadBuilder() {
             canUsePos ? posMap : undefined,
             gwRules.automaticSubstitutions,
           );
-          const deduction = transferSnap.exists()
-            ? Number(transferSnap.data().pointsDeduction ?? 0)
-            : 0;
           setCurrentGwPointsByPlayer(ptsMap);
           setCurrentGwDeduction(deduction);
           setCurrentGwTotalPoints(scored.totalPoints - deduction);
         } else {
           setCurrentGwPointsByPlayer(undefined);
           setCurrentGwTotalPoints(null);
-          const transferSnap = await getDoc(
-            doc(firestore, 'matchdays', currentGwScoreTarget.id, 'transfers', user.uid),
-          );
+          const deduction = await readGwDeduction();
           if (active) {
-            setCurrentGwDeduction(
-              transferSnap.exists() ? Number(transferSnap.data().pointsDeduction ?? 0) : 0,
-            );
+            setCurrentGwDeduction(deduction);
           }
         }
         if (active) {
@@ -956,7 +975,7 @@ export function SquadBuilder() {
       setSavedSquad(updatedSquad);
       setSquad(updatedSquad);
       setHasSavedSquad(true);
-      invalidateCachePrefix('league:');
+      invalidateSquadCache(auth.currentUser.uid);
       await loadTransferData(auth.currentUser.uid, matchdayId);
       setMessage(
         result.isInitialCreation
@@ -1020,7 +1039,7 @@ export function SquadBuilder() {
       setActiveTransferOutId('');
       setConfirmModalOpen(false);
       setSubmissionId('');
-      invalidateCachePrefix('league:');
+      invalidateSquadCache(auth.currentUser.uid);
       await loadTransferData(auth.currentUser.uid, matchdayId);
       setMessage(
         result.summary.batchPointsDeduction > 0
