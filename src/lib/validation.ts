@@ -79,18 +79,40 @@ export function scoreSquad(
   if (automaticSubstitutions && positions) {
     const ineligible = s.startingXI.filter((id) => didPlay[id] === false);
     const benchPlayed = s.benchPlayerIds.filter((id) => didPlay[id] !== false);
-    const formationIsValid = (ids: Set<string>) => {
+    const countPositions = (ids: Set<string>) => {
       const counts: Record<Position, number> = { GK: 0, DEF: 0, MID: 0, FWD: 0 };
       ids.forEach((id) => {
         const position = positions[id];
         if (position) counts[position]++;
       });
+      return counts;
+    };
+    const formationIsValid = (ids: Set<string>) => {
+      const counts = countPositions(ids);
       return (
         counts.GK === 1 &&
         counts.DEF >= 3 && counts.DEF <= 5 &&
         counts.MID >= 2 && counts.MID <= 5 &&
         counts.FWD >= 1 && counts.FWD <= 3
       );
+    };
+    const canFinishValidFormation = (
+      candidate: Set<string>,
+      remainingBench: string[],
+      slotsAfterThis: number,
+    ) => {
+      const counts = countPositions(candidate);
+      if (counts.GK > 1 || counts.DEF > 5 || counts.MID > 5 || counts.FWD > 3) return false;
+      const needDef = Math.max(0, 3 - counts.DEF);
+      const needMid = Math.max(0, 2 - counts.MID);
+      const needFwd = Math.max(0, 1 - counts.FWD);
+      if (needDef + needMid + needFwd > slotsAfterThis) return false;
+      const avail = { DEF: 0, MID: 0, FWD: 0 };
+      remainingBench.forEach((id) => {
+        const pos = positions[id];
+        if (pos === 'DEF' || pos === 'MID' || pos === 'FWD') avail[pos]++;
+      });
+      return avail.DEF >= needDef && avail.MID >= needMid && avail.FWD >= needFwd;
     };
 
     // The reserve goalkeeper only replaces the starting goalkeeper. Outfield
@@ -104,15 +126,21 @@ export function scoreSquad(
     }
 
     const absentOutfield = ineligible.filter((id) => positions[id] !== 'GK');
-    for (const substitute of benchPlayed.filter((id) => positions[id] !== 'GK')) {
-      const replaceable = absentOutfield.find(() => {
-        const candidate = new Set(effectiveXI);
-        candidate.add(substitute);
-        return formationIsValid(candidate);
-      });
-      if (!replaceable) continue;
-      effectiveXI.add(substitute);
-      absentOutfield.splice(absentOutfield.indexOf(replaceable), 1);
+    const outfieldBench = benchPlayed.filter((id) => positions[id] !== 'GK');
+    for (let i = 0; i < outfieldBench.length && absentOutfield.length > 0; i++) {
+      const substitute = outfieldBench[i];
+      const candidate = new Set(effectiveXI);
+      candidate.add(substitute);
+      const remainingBench = outfieldBench.slice(i + 1);
+      const slotsAfterThis = absentOutfield.length - 1;
+      if (
+        slotsAfterThis === 0
+          ? formationIsValid(candidate)
+          : canFinishValidFormation(candidate, remainingBench, slotsAfterThis)
+      ) {
+        effectiveXI.add(substitute);
+        absentOutfield.shift();
+      }
     }
   }
 

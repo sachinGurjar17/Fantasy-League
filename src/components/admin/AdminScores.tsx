@@ -5,9 +5,7 @@ import {
   doc,
   getDoc,
   getDocs,
-  query as fsQuery,
   serverTimestamp,
-  where,
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db } from '../../firebase';
@@ -75,8 +73,6 @@ export function AdminScores({
   const [grantingTransfers, setGrantingTransfers] = useState(false);
   const [deadlineInput, setDeadlineInput] = useState('');
   const [savingDeadline, setSavingDeadline] = useState(false);
-  const [excludedManagersCount, setExcludedManagersCount] = useState(0);
-  const [syncingManagers, setSyncingManagers] = useState(false);
   const [rebuildingBundles, setRebuildingBundles] = useState(false);
   const activePlayers = useMemo(
     () => playersList.filter((player) => player.active),
@@ -131,38 +127,6 @@ export function AdminScores({
       setCalculatedScores(nextCalculated);
     });
   }, [md, active?.status]);
-
-  useEffect(() => {
-    if (!db || !md || !active) {
-      setExcludedManagersCount(0);
-      return;
-    }
-    const firestore = db;
-    let live = true;
-    Promise.all([
-      getDocs(fsQuery(collection(firestore, 'squads'), where('published', '==', true))),
-      getDocs(collection(firestore, 'matchdays', md, 'squads')),
-    ])
-      .then(([squadsSnap, snapshotsSnap]) => {
-        if (!live) return;
-        const snapshotIds = new Set(snapshotsSnap.docs.map((d) => d.id));
-        const excluded = squadsSnap.docs.filter((d) => {
-          const data = d.data();
-          const initialNumber =
-            typeof data.initialMatchdayNumber === 'number'
-              ? data.initialMatchdayNumber
-              : undefined;
-          return !snapshotIds.has(d.id) && initialNumber !== undefined && initialNumber > active.number;
-        }).length;
-        setExcludedManagersCount(excluded);
-      })
-      .catch(() => {
-        if (live) setExcludedManagersCount(0);
-      });
-    return () => {
-      live = false;
-    };
-  }, [md, active]);
 
   useEffect(() => {
     setDeadlineInput(toLocalDateTimeInput(active?.deadlineIso));
@@ -556,52 +520,6 @@ export function AdminScores({
             </button>
           )}
         </div>
-
-        {active && excludedManagersCount > 0 && (
-          <div className="validation-copy" style={{ marginTop: 12 }}>
-            <strong>
-              {excludedManagersCount} manager squad{excludedManagersCount === 1 ? '' : 's'} currently
-              start after {active.name}
-            </strong>{' '}
-            (because they created or saved their squad after {active.name}&apos;s deadline closed),
-            so they show <b>0 pts</b> on the leaderboard for {active.name}.{' '}
-            <button
-              type="button"
-              className="button secondary small"
-              style={{ marginLeft: 8 }}
-              disabled={syncingManagers}
-              onClick={async () => {
-                if (!db || !auth?.currentUser || !active) return;
-                setSyncingManagers(true);
-                try {
-                  const res = await syncGameweekSquadSnapshotsAdmin({
-                    db,
-                    actorUid: auth.currentUser.uid,
-                    matchdayId: active.id,
-                    matchdayNumber: active.number,
-                    includeExcludedManagers: true,
-                  });
-                  setExcludedManagersCount(0);
-                  setNotice(
-                    `Included ${res.includedManagers} manager(s) and saved ${res.backfilledSnapshots} squad snapshot(s) for ${active.name}. Leaderboard points will now update immediately.`,
-                  );
-                } catch (err) {
-                  setNotice(
-                    err instanceof Error
-                      ? err.message
-                      : 'Could not include excluded managers in this gameweek.',
-                  );
-                } finally {
-                  setSyncingManagers(false);
-                }
-              }}
-            >
-              {syncingManagers
-                ? 'Updating managers…'
-                : `Include all ${excludedManagersCount} manager(s) in ${active.name}`}
-            </button>
-          </div>
-        )}
 
         {active && active.status === 'draft' && (
           <div className="admin-transfer-controls" style={{ marginTop: 10 }}>

@@ -366,6 +366,40 @@ describe('gameweek squad scoring', () => {
       positions,
     );
     expect(keeperOut.basePoints).toBe(15);
+
+    // 3-4-3 XI where 1 DEF (d3) and 1 MID (m3) miss, and bench order is [g2, m4, d4, d5]:
+    // Bench #1 (m4) should still enter alongside Bench #2 (d4) because d4 restores 3 DEF.
+    const multiSubSquad = {
+      ...autosubSquad,
+      startingXI: ['g1', 'd1', 'd2', 'd3', 'm1', 'm2', 'm3', 'f1', 'f2', 'f3', 'm5'],
+      benchPlayerIds: ['g2', 'm4', 'd4', 'd5'],
+    };
+    const multiSub = scoreSquad(
+      multiSubSquad,
+      {
+        g1: 2,
+        d1: 2,
+        d2: 2,
+        d3: 0,
+        d4: 6,
+        d5: 1,
+        m1: 2,
+        m2: 2,
+        m3: 0,
+        m4: 8,
+        m5: 2,
+        f1: 2,
+        f2: 2,
+        f3: 2,
+      },
+      { g1: true, g2: false, d3: false, m3: false, m4: true, d4: true, d5: true },
+      2,
+      2,
+      positions,
+    );
+    // Remaining 9 starters = 18 pts + m4 (8) + d4 (6) = 32 base + 2 captain = 34
+    expect(multiSub.basePoints).toBe(32);
+    expect(multiSub.totalPoints).toBe(34);
   });
 
   it('does not edit a published gameweek until it has been explicitly reopened', () => {
